@@ -1,3 +1,4 @@
+
 {
   "expo": {
     "name": "ShakilHub",
@@ -6,9 +7,12 @@
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+
     "ios": {
       "supportsTablet": true
     },
+
     "android": {
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
@@ -17,9 +21,12 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       }
     },
+
     "web": {
+      "bundler": "metro",
       "favicon": "./assets/favicon.png"
     },
+
     "plugins": [
       "expo-video"
     ]
