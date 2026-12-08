@@ -16,6 +16,8 @@ const BLUE = "#1877F2";
 const BUCKET = "post-images";
 const MAX_VIDEO_MB = 50;
 const STORY_MS = 6000;
+const MSG_REACTIONS = ["👍", "❤️", "😆", "😮", "😢", "😡"];
+const EDIT_WINDOW_MS = 5 * 60 * 1000; // messages can be edited for 5 minutes
 const STORY_BGS = ["#1877F2", "#8E44AD", "#E41E3F", "#F5A623", "#00A5A5", "#2E7D32", "#222B45"];
 const MEDIA_MAX_HEIGHT = 600;
 
@@ -249,6 +251,9 @@ export default function App() {
   const [sendingMedia, setSendingMedia] = useState(false);
   const [showEmoji, setShowEmoji] = useState(false);
   const [onlineIds, setOnlineIds] = useState({});
+  const [reactions, setReactions] = useState([]); // message reactions
+  const [msgMenu, setMsgMenu] = useState(null);   // message whose menu is open
+  const [editingMsg, setEditingMsg] = useState(null);
 
   useEffect(() => {
     if (!recording) return;
@@ -279,6 +284,15 @@ export default function App() {
   const [viewed, setViewed] = useState({});
   const [creating, setCreating] = useState(false);
   const [sDraft, setSDraft] = useState({ mode: null, asset: null, text: "", bg: STORY_BGS[0] });
+  const [storyViews, setStoryViews] = useState([]);
+  const [storyReacts, setStoryReacts] = useState([]);
+  const [showViewers, setShowViewers] = useState(false);
+  const [storyReply, setStoryReply] = useState("");
+  const [storyPaused, setStoryPaused] = useState(false);
+  const [flyEmoji, setFlyEmoji] = useState(null);
+  const [storyToast, setStoryToast] = useState("");
+  const pausedRef = useRef(false);
+  const viewLogged = useRef({});
 
   const chatUserRef = useRef(null);
   const chatScrollRef = useRef(null);
@@ -387,6 +401,7 @@ export default function App() {
     fetchMessages();
     fetchFollows();
     fetchStories();
+    fetchReactions();
 
     const channel = supabase
       .channel("messages-" + me)
@@ -401,6 +416,20 @@ export default function App() {
             supabase.from("messages").update({ read: true }).eq("id", message.id).then(() => {});
           }
         }
+      )
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "messages" },
+        (payload) => {
+          const m = payload.new;
+          if (!m || (m.sender_id !== me && m.receiver_id !== me)) return;
+          setAllMessages((prev) => prev.map((x) => (x.id === m.id ? { ...x, ...m } : x)));
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "message_reactions" },
+        () => { fetchReactions(); }
       )
       .subscribe();
 
@@ -560,12 +589,28 @@ export default function App() {
     setFollows(data || []);
   };
 
+  const fetchReactions = async () => {
+    const { data, error } = await supabase.from("message_reactions").select("message_id,user_id,emoji");
+    if (error) { console.log("Reactions load error:", error.message); return; }
+    setReactions(data || []);
+  };
+
+  const fetchStoryExtras = async () => {
+    const [v, r] = await Promise.all([
+      supabase.from("story_views").select("story_id,viewer_id,created_at"),
+      supabase.from("story_reactions").select("story_id,user_id,emoji"),
+    ]);
+    if (!v.error) setStoryViews(v.data || []);
+    if (!r.error) setStoryReacts(r.data || []);
+  };
+
   const fetchStories = async () => {
     const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
     const { data, error } = await supabase
       .from("stories").select("*").gte("created_at", since).order("created_at", { ascending: true });
     if (error) { console.log("Stories load error:", error.message); return; }
     setStories(data || []);
+    fetchStoryExtras();
   };
 
   const fetchNotifications = async () => {
@@ -847,6 +892,12 @@ export default function App() {
   // ---------- STORIES ----------
   const curGroup = viewer ? storyGroups[viewer.gi] : null;
   const curStory = curGroup ? curGroup.list[viewer.si] : null;
+  const sViews = curStory ? storyViews.filter((v) => v.story_id === curStory.id) : [];
+  const sReacts = curStory ? storyReacts.filter((r) => r.story_id === curStory.id) : [];
+  const myStoryReact = curStory
+    ? storyReacts.find((r) => r.story_id === curStory.id && r.user_id === me)
+    : null;
+  pausedRef.current = storyPaused || showViewers;
 
   const openStory = (uid) => {
     const gi = storyGroups.findIndex((g) => g.uid === uid);
@@ -854,7 +905,7 @@ export default function App() {
     const firstUnseen = storyGroups[gi].list.findIndex((st) => !viewed[st.id]);
     setViewer({ gi, si: firstUnseen >= 0 ? firstUnseen : 0 });
   };
-  const closeStory = () => setViewer(null);
+  const closeStory = () => { setViewer(null); setShowViewers(false); setStoryReply(""); setStoryPaused(false); };
   const nextStory = () =>
     setViewer((v) => {
       if (!v) return v;
@@ -871,18 +922,94 @@ export default function App() {
       return { gi: v.gi, si: 0 };
     });
 
-  // auto-advance timer + progress bar
+  // auto-advance timer + progress bar (pauses while typing a reply / viewing the viewers list)
   useEffect(() => {
     if (!viewer || !curStory) return;
     setViewed((prev) => (prev[curStory.id] ? prev : { ...prev, [curStory.id]: true }));
+
+    if (curStory.user_id !== me) {
+      // tell the owner that I viewed this story
+      if (!viewLogged.current[curStory.id]) {
+        viewLogged.current[curStory.id] = true;
+        supabase.from("story_views")
+          .insert({ story_id: curStory.id, viewer_id: me })
+          .then(() => {}, () => {});
+      }
+    } else {
+      fetchStoryExtras();
+    }
+
     setStoryProgress(0);
-    const start = Date.now();
+    let elapsed = 0;
     const t = setInterval(() => {
-      const pr = (Date.now() - start) / STORY_MS;
+      if (pausedRef.current) return;
+      elapsed += 60;
+      const pr = elapsed / STORY_MS;
       if (pr >= 1) { clearInterval(t); nextStory(); } else setStoryProgress(pr);
     }, 60);
     return () => clearInterval(t);
   }, [viewer?.gi, viewer?.si, curStory?.id]);
+
+  const toastStory = (text) => {
+    setStoryToast(text);
+    setTimeout(() => setStoryToast(""), 1600);
+  };
+
+  const reactToStory = async (emoji) => {
+    if (!curStory || !me) return;
+    const sid = curStory.id;
+    const mineR = storyReacts.find((r) => r.story_id === sid && r.user_id === me);
+    const removing = !!mineR && mineR.emoji === emoji;
+
+    setStoryReacts((prev) => {
+      const rest = prev.filter((r) => !(r.story_id === sid && r.user_id === me));
+      return removing ? rest : [...rest, { story_id: sid, user_id: me, emoji }];
+    });
+    if (!removing) {
+      setFlyEmoji(emoji);
+      setTimeout(() => setFlyEmoji(null), 900);
+    }
+
+    try {
+      if (removing) {
+        const { error } = await supabase.from("story_reactions").delete()
+          .eq("story_id", sid).eq("user_id", me);
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.from("story_reactions")
+          .upsert({ story_id: sid, user_id: me, emoji }, { onConflict: "story_id,user_id" });
+        if (error) throw error;
+      }
+    } catch (error) {
+      toastStory("React দেওয়া যায়নি: " + error.message);
+      fetchStoryExtras();
+    }
+  };
+
+  // reply goes to the owner's Messenger inbox (same as Facebook)
+  const sendStoryReply = async () => {
+    const text = storyReply.trim();
+    if (!text || !curStory || !me) return;
+    try {
+      const { data, error } = await supabase
+        .from("messages")
+        .insert({
+          sender_id: me,
+          receiver_id: curStory.user_id,
+          read: false,
+          content: "↩ Replied to your story: " + text,
+        })
+        .select()
+        .single();
+      if (error) throw error;
+      addMessage(data);
+      setStoryReply("");
+      setStoryPaused(false);
+      toastStory("Reply পাঠানো হয়েছে ✅");
+    } catch (error) {
+      toastStory("Reply যায়নি: " + error.message);
+    }
+  };
 
   const resetStoryDraft = () => setSDraft({ mode: null, asset: null, text: "", bg: STORY_BGS[0] });
 
@@ -1130,6 +1257,89 @@ export default function App() {
     markRead(user.id);
   };
 
+  // ---------- MESSAGE ACTIONS (react / edit within 5 min / unsend) ----------
+  const canEdit = (m) =>
+    !!m && m.sender_id === me && !m.deleted && !m.media_type && !!m.content &&
+    Date.now() - new Date(m.created_at).getTime() < EDIT_WINDOW_MS;
+
+  const reactToMessage = async (m, emoji) => {
+    setMsgMenu(null);
+    const mineR = reactions.find((r) => r.message_id === m.id && r.user_id === me);
+    const removing = !!mineR && mineR.emoji === emoji;
+
+    setReactions((prev) => {
+      const rest = prev.filter((r) => !(r.message_id === m.id && r.user_id === me));
+      return removing ? rest : [...rest, { message_id: m.id, user_id: me, emoji }];
+    });
+
+    try {
+      if (removing) {
+        const { error } = await supabase.from("message_reactions").delete()
+          .eq("message_id", m.id).eq("user_id", me);
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.from("message_reactions")
+          .upsert({ message_id: m.id, user_id: me, emoji }, { onConflict: "message_id,user_id" });
+        if (error) throw error;
+      }
+    } catch (error) {
+      showMessage("React দেওয়া যায়নি: " + error.message, "error");
+      fetchReactions();
+    }
+  };
+
+  const unsendMessage = async (m) => {
+    setMsgMenu(null);
+    try {
+      const { error } = await supabase
+        .from("messages")
+        .update({ deleted: true, content: "", media_url: null, media_type: null })
+        .eq("id", m.id)
+        .eq("sender_id", me);
+      if (error) throw error;
+      setAllMessages((prev) =>
+        prev.map((x) => (x.id === m.id ? { ...x, deleted: true, content: "", media_url: null, media_type: null } : x))
+      );
+    } catch (error) {
+      showMessage("Unsend করা যায়নি: " + error.message, "error");
+    }
+  };
+
+  const startEdit = (m) => {
+    setMsgMenu(null);
+    setEditingMsg(m);
+    setChatInput(m.content);
+  };
+
+  const cancelEdit = () => { setEditingMsg(null); setChatInput(""); };
+
+  const saveEdit = async () => {
+    const m = editingMsg;
+    const content = chatInput.trim();
+    if (!m) return;
+    if (!content) { showMessage("লেখা খালি রাখা যাবে না", "error"); return; }
+    if (!canEdit(m)) {
+      showMessage("৫ মিনিট পার হয়ে গেছে, আর Edit করা যায় না", "error");
+      cancelEdit();
+      return;
+    }
+    if (content === m.content) { cancelEdit(); return; }
+
+    try {
+      const editedAt = new Date().toISOString();
+      const { error } = await supabase
+        .from("messages")
+        .update({ content, edited_at: editedAt })
+        .eq("id", m.id)
+        .eq("sender_id", me);
+      if (error) throw error;
+      setAllMessages((prev) => prev.map((x) => (x.id === m.id ? { ...x, content, edited_at: editedAt } : x)));
+      cancelEdit();
+    } catch (error) {
+      showMessage("Edit করা যায়নি: " + error.message, "error");
+    }
+  };
+
   const insertMessage = async (payload) => {
     const { data, error } = await supabase
       .from("messages")
@@ -1141,6 +1351,7 @@ export default function App() {
   };
 
   const sendMessage = async () => {
+    if (editingMsg) { await saveEdit(); return; }
     const content = chatInput.trim();
     if (!content || !chatUser || !me) return;
     setChatInput("");
@@ -1811,9 +2022,38 @@ export default function App() {
 
             {chatMessages.map((m) => {
               const mine = m.sender_id === me;
+              const rs = reactions.filter((r) => r.message_id === m.id);
+              const uniq = Array.from(new Set(rs.map((r) => r.emoji)));
+
+              if (m.deleted) {
+                return (
+                  <View key={m.id} style={[styles.bubbleRow, mine && styles.bubbleRowMine]}>
+                    <View style={styles.bubbleDeleted}>
+                      <Text style={styles.bubbleDeletedText}>
+                        {mine ? "You unsent a message" : chatUser.name + " unsent a message"}
+                      </Text>
+                    </View>
+                  </View>
+                );
+              }
+
+              const moreBtn = (
+                <TouchableOpacity style={styles.moreMsg} onPress={() => setMsgMenu(m)}>
+                  <Ionicons name="ellipsis-horizontal" size={18} color="#8A8D91" />
+                </TouchableOpacity>
+              );
+
               return (
-                <View key={m.id} style={[styles.bubbleRow, mine && styles.bubbleRowMine]}>
-                  <View style={[styles.bubble, mine ? styles.bubbleMine : styles.bubbleTheirs]}>
+                <View
+                  key={m.id}
+                  style={[styles.bubbleRow, mine && styles.bubbleRowMine, rs.length > 0 && { marginBottom: 16 }]}
+                >
+                  {mine ? moreBtn : null}
+                  <Pressable
+                    onLongPress={() => setMsgMenu(m)}
+                    delayLongPress={300}
+                    style={[styles.bubble, mine ? styles.bubbleMine : styles.bubbleTheirs]}
+                  >
                     {m.media_type === "image" ? (
                       <Image source={{ uri: m.media_url }} style={styles.chatImage} resizeMode="cover" />
                     ) : null}
@@ -1822,12 +2062,34 @@ export default function App() {
                     {m.content ? (
                       <Text style={[styles.bubbleText, mine && styles.bubbleTextMine]}>{m.content}</Text>
                     ) : null}
-                    <Text style={[styles.bubbleTime, mine && styles.bubbleTimeMine]}>{formatClock(m.created_at)}</Text>
-                  </View>
+                    <Text style={[styles.bubbleTime, mine && styles.bubbleTimeMine]}>
+                      {formatClock(m.created_at)}
+                      {m.edited_at ? " · Edited" : ""}
+                    </Text>
+                    {rs.length > 0 ? (
+                      <View style={[styles.reactBadge, mine ? { left: -8 } : { right: -8 }]}>
+                        <Text style={styles.reactBadgeText}>
+                          {uniq.join("")}
+                          {rs.length > 1 ? " " + rs.length : ""}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </Pressable>
+                  {!mine ? moreBtn : null}
                 </View>
               );
             })}
           </ScrollView>
+
+          {editingMsg ? (
+            <View style={styles.editBar}>
+              <Ionicons name="create-outline" size={18} color={BLUE} />
+              <Text style={styles.editBarText} numberOfLines={1}>Editing: {editingMsg.content}</Text>
+              <TouchableOpacity onPress={cancelEdit}>
+                <Ionicons name="close" size={20} color="#65676B" />
+              </TouchableOpacity>
+            </View>
+          ) : null}
 
           {showEmoji && !recording ? (
             <View style={styles.emojiPanel}>
@@ -1895,6 +2157,53 @@ export default function App() {
             )}
           </View>
         </View>
+
+        {/* MESSAGE MENU: react / edit / unsend */}
+        {msgMenu ? (
+          <View style={styles.mmOverlay}>
+            <Pressable style={styles.mmBackdrop} onPress={() => setMsgMenu(null)} />
+            <View style={styles.mmCard}>
+              <View style={styles.mmReacts}>
+                {MSG_REACTIONS.map((e) => {
+                  const on = reactions.find((r) => r.message_id === msgMenu.id && r.user_id === me)?.emoji === e;
+                  return (
+                    <TouchableOpacity
+                      key={e}
+                      style={[styles.mmEmoji, on && styles.mmEmojiOn]}
+                      onPress={() => reactToMessage(msgMenu, e)}
+                    >
+                      <Text style={{ fontSize: 28 }}>{e}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {msgMenu.sender_id === me && !msgMenu.deleted ? (
+                <>
+                  {msgMenu.content && !msgMenu.media_type ? (
+                    <TouchableOpacity
+                      style={styles.mmRow}
+                      onPress={() =>
+                        canEdit(msgMenu)
+                          ? startEdit(msgMenu)
+                          : showMessage("৫ মিনিট পার হয়ে গেছে, আর Edit করা যায় না", "error")
+                      }
+                    >
+                      <Ionicons name="create-outline" size={22} color="#050505" />
+                      <Text style={styles.mmRowText}>Edit</Text>
+                      <Text style={styles.mmHint}>{canEdit(msgMenu) ? "৫ মিনিটের মধ্যে" : "সময় শেষ"}</Text>
+                    </TouchableOpacity>
+                  ) : null}
+
+                  <TouchableOpacity style={styles.mmRow} onPress={() => unsendMessage(msgMenu)}>
+                    <Ionicons name="trash-outline" size={22} color="#E41E3F" />
+                    <Text style={[styles.mmRowText, { color: "#E41E3F" }]}>Unsend</Text>
+                  </TouchableOpacity>
+                </>
+              ) : null}
+            </View>
+          </View>
+        ) : null}
       </KeyboardAvoidingView>
     );
   }
@@ -1946,7 +2255,7 @@ export default function App() {
                     </Text>
                     <Text style={[styles.convoLast, c.unread > 0 && styles.convoUnread]} numberOfLines={1}>
                       {c.last.sender_id === me ? "You: " : ""}
-                      {c.last.media_type === "image" ? "📷 Photo" : c.last.media_type === "video" ? "🎥 Video" : c.last.media_type === "audio" ? "🎤 Voice message" : c.last.content} · {formatDate(c.last.created_at)}
+                      {c.last.deleted ? "Message unsent" : c.last.media_type === "image" ? "📷 Photo" : c.last.media_type === "video" ? "🎥 Video" : c.last.media_type === "audio" ? "🎤 Voice message" : c.last.content} · {formatDate(c.last.created_at)}
                     </Text>
                   </View>
                   {c.unread > 0 ? <View style={styles.unreadDot} /> : null}
@@ -2396,6 +2705,100 @@ export default function App() {
               <Pressable style={{ flex: 2 }} onPress={nextStory} />
             </View>
 
+            {flyEmoji ? (
+              <View style={styles.flyWrap} pointerEvents="none">
+                <Text style={styles.flyText}>{flyEmoji}</Text>
+              </View>
+            ) : null}
+
+            {storyToast ? (
+              <View style={styles.svToast} pointerEvents="none">
+                <Text style={styles.svToastText}>{storyToast}</Text>
+              </View>
+            ) : null}
+
+            <View style={styles.svBottom} pointerEvents="box-none">
+              {curStory.user_id === me ? (
+                <TouchableOpacity
+                  style={styles.svStats}
+                  onPress={() => { fetchStoryExtras(); setShowViewers(true); }}
+                >
+                  <Ionicons name="eye" size={20} color="#fff" />
+                  <Text style={styles.svStatsText}>{sViews.length} viewers</Text>
+                  {sReacts.length > 0 ? (
+                    <Text style={styles.svStatsText}>
+                      {"  •  "}{Array.from(new Set(sReacts.map((r) => r.emoji))).join("")} {sReacts.length}
+                    </Text>
+                  ) : null}
+                  <Ionicons name="chevron-up" size={18} color="#fff" style={{ marginLeft: "auto" }} />
+                </TouchableOpacity>
+              ) : (
+                <>
+                  <View style={styles.svReacts}>
+                    {MSG_REACTIONS.map((e) => (
+                      <TouchableOpacity
+                        key={e}
+                        style={[styles.svEmoji, myStoryReact?.emoji === e && styles.svEmojiOn]}
+                        onPress={() => reactToStory(e)}
+                      >
+                        <Text style={{ fontSize: 30 }}>{e}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <View style={styles.svReplyRow}>
+                    <TextInput
+                      style={styles.svInput}
+                      placeholder={"Reply to " + (profileMap[curStory.user_id]?.name || curStory.user_name) + "..."}
+                      placeholderTextColor="rgba(255,255,255,0.7)"
+                      value={storyReply}
+                      onChangeText={setStoryReply}
+                      onFocus={() => setStoryPaused(true)}
+                      onBlur={() => setStoryPaused(false)}
+                      onSubmitEditing={sendStoryReply}
+                      returnKeyType="send"
+                    />
+                    <TouchableOpacity onPress={sendStoryReply}>
+                      <Ionicons name="send" size={24} color="#fff" />
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
+            </View>
+
+            {showViewers ? (
+              <View style={styles.vwSheet}>
+                <View style={styles.vwHead}>
+                  <Text style={styles.vwTitle}>Story views ({sViews.length})</Text>
+                  <TouchableOpacity onPress={() => setShowViewers(false)}>
+                    <Ionicons name="close" size={26} color="#050505" />
+                  </TouchableOpacity>
+                </View>
+                <ScrollView>
+                  {sViews.length === 0 ? (
+                    <Text style={styles.emptyText}>এখনো কেউ দেখেনি।</Text>
+                  ) : (
+                    sViews
+                      .slice()
+                      .sort((x, y) => new Date(y.created_at) - new Date(x.created_at))
+                      .map((v) => {
+                        const u = profileMap[v.viewer_id] || { name: "ShakilHub User" };
+                        const r = sReacts.find((x) => x.user_id === v.viewer_id);
+                        return (
+                          <View key={v.viewer_id} style={styles.personRow}>
+                            <Avatar name={u.name} size={44} uri={u.avatar_url} online={isOnline(v.viewer_id)} />
+                            <View style={styles.personInfo}>
+                              <Text style={styles.personName}>{u.name}</Text>
+                              <Text style={styles.chatStatus}>{formatDate(v.created_at)}</Text>
+                            </View>
+                            {r ? <Text style={{ fontSize: 26 }}>{r.emoji}</Text> : null}
+                          </View>
+                        );
+                      })
+                  )}
+                </ScrollView>
+              </View>
+            ) : null}
+
             <View style={styles.sTop} pointerEvents="box-none">
               <View style={styles.sBars}>
                 {curGroup.list.map((st, i) => (
@@ -2517,7 +2920,7 @@ const styles = StyleSheet.create({
   ovShare: { flex: 1, paddingVertical: 13, borderRadius: 9, backgroundColor: BLUE, alignItems: "center" },
   ovShareText: { color: "#fff", fontWeight: "bold", fontSize: 15 },
   sMedia: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "#000" },
-  sTapRow: { position: "absolute", top: 90, left: 0, right: 0, bottom: 0, flexDirection: "row" },
+  sTapRow: { position: "absolute", top: 90, left: 0, right: 0, bottom: 170, flexDirection: "row" },
   sTop: { position: "absolute", top: 0, left: 0, right: 0, padding: 10, zIndex: 5 },
   sBars: { flexDirection: "row", gap: 4 },
   sBarBg: { flex: 1, height: 3, borderRadius: 2, backgroundColor: "rgba(255,255,255,0.35)", overflow: "hidden" },
@@ -2526,6 +2929,21 @@ const styles = StyleSheet.create({
   sUser: { flexDirection: "row", alignItems: "center" },
   sUserName: { color: "#fff", fontWeight: "bold", fontSize: 15 },
   sTime: { color: "#D0D3D8", fontSize: 12 },
+  svBottom: { position: "absolute", left: 0, right: 0, bottom: 0, padding: 12, zIndex: 6 },
+  svStats: { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "rgba(0,0,0,0.55)", borderRadius: 14, paddingVertical: 12, paddingHorizontal: 14 },
+  svStatsText: { color: "#fff", fontSize: 14, fontWeight: "600" },
+  svReacts: { flexDirection: "row", justifyContent: "space-around", marginBottom: 10 },
+  svEmoji: { padding: 6, borderRadius: 24 },
+  svEmojiOn: { backgroundColor: "rgba(255,255,255,0.28)" },
+  svReplyRow: { flexDirection: "row", alignItems: "center", gap: 10, borderWidth: 1, borderColor: "rgba(255,255,255,0.6)", borderRadius: 26, paddingHorizontal: 16, backgroundColor: "rgba(0,0,0,0.35)" },
+  svInput: { flex: 1, color: "#fff", fontSize: 15, paddingVertical: 12, ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
+  svToast: { position: "absolute", left: 0, right: 0, bottom: 190, alignItems: "center", zIndex: 8 },
+  svToastText: { backgroundColor: "rgba(0,0,0,0.75)", color: "#fff", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 16, fontSize: 13, overflow: "hidden" },
+  flyWrap: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center", zIndex: 7 },
+  flyText: { fontSize: 110 },
+  vwSheet: { position: "absolute", left: 0, right: 0, bottom: 0, maxHeight: "65%", backgroundColor: "#FFFFFF", borderTopLeftRadius: 18, borderTopRightRadius: 18, padding: 14, zIndex: 20 },
+  vwHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 6 },
+  vwTitle: { fontSize: 18, fontWeight: "bold", color: "#050505" },
   sBigText: { color: "#fff", fontSize: 30, fontWeight: "bold", textAlign: "center" },
 
   // POST CARD
@@ -2654,6 +3072,22 @@ const styles = StyleSheet.create({
   bubble: { maxWidth: "78%", paddingVertical: 8, paddingHorizontal: 13, borderRadius: 18 },
   bubbleMine: { backgroundColor: BLUE, borderBottomRightRadius: 4 },
   bubbleTheirs: { backgroundColor: "#E4E6EB", borderBottomLeftRadius: 4 },
+  moreMsg: { padding: 6, alignSelf: "center" },
+  bubbleDeleted: { borderWidth: 1, borderColor: "#CED0D4", borderRadius: 18, paddingVertical: 8, paddingHorizontal: 13 },
+  bubbleDeletedText: { color: "#65676B", fontSize: 14, fontStyle: "italic" },
+  reactBadge: { position: "absolute", bottom: -14, backgroundColor: "#FFFFFF", borderRadius: 12, paddingHorizontal: 6, paddingVertical: 1, borderWidth: 1, borderColor: "#E4E6EB", shadowColor: "#000", shadowOpacity: 0.1, shadowRadius: 2, shadowOffset: { width: 0, height: 1 } },
+  reactBadgeText: { fontSize: 13, color: "#050505" },
+  editBar: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: "#E7F3FF", borderTopWidth: 1, borderTopColor: "#D0E4FF" },
+  editBarText: { flex: 1, color: "#050505", fontSize: 13 },
+  mmOverlay: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center", zIndex: 50 },
+  mmBackdrop: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.45)" },
+  mmCard: { width: "86%", maxWidth: 360, backgroundColor: "#FFFFFF", borderRadius: 16, paddingVertical: 10, overflow: "hidden" },
+  mmReacts: { flexDirection: "row", justifyContent: "space-around", paddingHorizontal: 6, paddingBottom: 8, borderBottomWidth: 1, borderBottomColor: "#E4E6EB" },
+  mmEmoji: { padding: 6, borderRadius: 22 },
+  mmEmojiOn: { backgroundColor: "#E7F3FF" },
+  mmRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 13, paddingHorizontal: 18 },
+  mmRowText: { flex: 1, fontSize: 16, fontWeight: "600", color: "#050505" },
+  mmHint: { fontSize: 12, color: "#65676B" },
   chatImage: { width: 220, height: 260, borderRadius: 12, backgroundColor: "#E4E6EB" },
   chatVideo: { width: 220, height: 260, borderRadius: 12, backgroundColor: "#000" },
   voiceRow: { flexDirection: "row", alignItems: "center", gap: 8, width: 200 },
