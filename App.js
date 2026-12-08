@@ -1,18 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  View,
-  Text,
-  TextInput,
-  TouchableOpacity,
-  ScrollView,
-  StyleSheet,
-  StatusBar,
-  ActivityIndicator,
-  Alert,
-  Platform,
-  Image,
-  KeyboardAvoidingView,
-  Pressable,
+  View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, StatusBar,
+  ActivityIndicator, Alert, Platform, Image, KeyboardAvoidingView, Pressable, Linking,
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
 import { useVideoPlayer, VideoView } from "expo-video";
@@ -21,6 +10,10 @@ import { supabase } from "./supabase";
 
 const BLUE = "#1877F2";
 const BUCKET = "post-images";
+const MAX_VIDEO_MB = 50;
+const STORY_MS = 6000;
+const STORY_BGS = ["#1877F2", "#8E44AD", "#E41E3F", "#F5A623", "#00A5A5", "#2E7D32", "#222B45"];
+const MEDIA_MAX_HEIGHT = 600;
 
 const REACTIONS = [
   { key: "like", emoji: "👍", label: "Like", color: BLUE },
@@ -30,7 +23,6 @@ const REACTIONS = [
   { key: "sad", emoji: "😢", label: "Sad", color: "#F7B125" },
   { key: "angry", emoji: "😡", label: "Angry", color: "#E9710F" },
 ];
-const MAX_VIDEO_MB = 50;
 
 const TABS = [
   { key: "home", icon: "home", off: "home-outline" },
@@ -40,136 +32,114 @@ const TABS = [
   { key: "menu", icon: "menu", off: "menu" },
 ];
 
-const AVATAR_COLORS = [
-  "#1877F2",
-  "#42B72A",
-  "#F5A623",
-  "#E41E3F",
-  "#8E44AD",
-  "#00A5A5",
-];
+const AVATAR_COLORS = ["#1877F2", "#42B72A", "#F5A623", "#E41E3F", "#8E44AD", "#00A5A5"];
 
-// AVATAR
-function Avatar({ name, size = 42 }) {
+// PERSONAL DETAILS
+const DETAIL_FIELDS = [
+  { key: "lives_in", prefix: "Lives in ", label: "Lives in", icon: "location-outline", ph: "Madhabpur, Sylhet, Bangladesh" },
+  { key: "hometown", prefix: "From ", label: "From", icon: "home-outline", ph: "Habiganj" },
+  { key: "birthday", prefix: "", label: "Birthday", icon: "gift-outline", ph: "12 December 2005" },
+  { key: "relationship", prefix: "Relationship: ", label: "Relationship", icon: "heart-outline", ph: "Single / In a relationship / Married" },
+  { key: "work", prefix: "", label: "Work", icon: "briefcase-outline", ph: "Software engineer at ..." },
+  { key: "education", prefix: "", label: "Education", icon: "school-outline", ph: "Habiganj Polytechnic Institute" },
+];
+const CONTACT_FIELDS = [
+  { key: "instagram", label: "Instagram", icon: "logo-instagram", ph: "username" },
+  { key: "tiktok", label: "TikTok", icon: "logo-tiktok", ph: "username" },
+  { key: "youtube", label: "YouTube", icon: "logo-youtube", ph: "@channel" },
+  { key: "linkedin", label: "LinkedIn", icon: "logo-linkedin", ph: "username বা পুরো লিংক" },
+  { key: "github", label: "GitHub", icon: "logo-github", ph: "username" },
+];
+const linkFor = (key, v) => {
+  if (/^https?:\/\//i.test(v)) return v;
+  const h = v.replace(/^@/, "").trim();
+  const map = {
+    instagram: "https://instagram.com/" + h,
+    tiktok: "https://www.tiktok.com/@" + h,
+    youtube: "https://youtube.com/@" + h,
+    linkedin: "https://www.linkedin.com/in/" + h,
+    github: "https://github.com/" + h,
+  };
+  return map[key];
+};
+
+// AVATAR (photo if available, otherwise first letter)
+function Avatar({ name, size = 42, uri }) {
+  if (uri) {
+    return (
+      <Image
+        source={{ uri }}
+        style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: "#E4E6EB" }}
+      />
+    );
+  }
   const text = (name || "U").trim() || "U";
   const color = AVATAR_COLORS[text.charCodeAt(0) % AVATAR_COLORS.length];
-
   return (
     <View
       style={{
-        width: size,
-        height: size,
-        borderRadius: size / 2,
-        backgroundColor: color,
-        alignItems: "center",
-        justifyContent: "center",
+        width: size, height: size, borderRadius: size / 2, backgroundColor: color,
+        alignItems: "center", justifyContent: "center",
       }}
     >
-      <Text
-        style={{ color: "#fff", fontWeight: "bold", fontSize: size * 0.42 }}
-      >
+      <Text style={{ color: "#fff", fontWeight: "bold", fontSize: size * 0.42 }}>
         {text.charAt(0).toUpperCase()}
       </Text>
     </View>
   );
 }
 
-// Facebook-like media sizing: full width, real shape, never cropped
-const MEDIA_MAX_HEIGHT = 600;
-
-// POST IMAGE (full width like Facebook: shape between 4:5 and 1.91:1)
+// POST IMAGE
 function PostImage({ uri }) {
   const [ratio, setRatio] = useState(1);
-
   useEffect(() => {
     let alive = true;
-
-    Image.getSize(
-      uri,
-      (w, h) => {
-        if (alive && w && h) setRatio(w / h);
-      },
-      () => {}
-    );
-
-    return () => {
-      alive = false;
-    };
+    Image.getSize(uri, (w, h) => { if (alive && w && h) setRatio(w / h); }, () => {});
+    return () => { alive = false; };
   }, [uri]);
-
   const clamped = Math.min(1.91, Math.max(0.8, ratio));
-
-  return (
-    <Image
-      source={{ uri }}
-      style={[styles.postImage, { aspectRatio: clamped }]}
-      resizeMode="cover"
-    />
-  );
+  return <Image source={{ uri }} style={[styles.postImage, { aspectRatio: clamped }]} resizeMode="cover" />;
 }
 
-// VIDEO PLAYER (box follows the real video shape when it can be read)
+// VIDEO PLAYER
 function PostVideo({ uri, style, autoSize = false }) {
-  const player = useVideoPlayer(uri, (p) => {
-    p.loop = false;
-  });
+  const player = useVideoPlayer(uri, (p) => { p.loop = false; });
   const [ratio, setRatio] = useState(16 / 9);
   const [width, setWidth] = useState(0);
 
   useEffect(() => {
     if (!autoSize) return;
-
     const readSize = () => {
       try {
         const size = player.videoTrack?.size;
         if (size?.width && size?.height) setRatio(size.width / size.height);
       } catch (e) {}
     };
-
     readSize();
-
     const subs = [];
     try {
       subs.push(player.addListener("videoTrackChange", readSize));
       subs.push(player.addListener("statusChange", readSize));
     } catch (e) {}
-
-    return () => {
-      subs.forEach((sub) => {
-        try {
-          sub.remove();
-        } catch (e) {}
-      });
-    };
+    return () => subs.forEach((s) => { try { s.remove(); } catch (e) {} });
   }, [player, autoSize]);
 
   if (!autoSize) {
-    return (
-      <VideoView
-        player={player}
-        style={style}
-        nativeControls
-        contentFit="contain"
-      />
-    );
+    return <VideoView player={player} style={style} nativeControls contentFit="contain" />;
   }
-
   const clamped = Math.min(1.78, Math.max(0.5, ratio));
   const height = width ? Math.min(width / clamped, MEDIA_MAX_HEIGHT) : 300;
-
   return (
-    <View
-      style={styles.videoBox}
-      onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
-    >
-      <VideoView
-        player={player}
-        style={{ width: "100%", height }}
-        nativeControls
-        contentFit="contain"
-      />
+    <View style={styles.videoBox} onLayout={(e) => setWidth(e.nativeEvent.layout.width)}>
+      <VideoView player={player} style={{ width: "100%", height }} nativeControls contentFit="contain" />
     </View>
   );
+}
+
+// STORY VIDEO (autoplay, muted loop)
+function StoryVideo({ uri }) {
+  const player = useVideoPlayer(uri, (p) => { p.loop = true; p.play(); });
+  return <VideoView player={player} style={{ width: "100%", height: "100%" }} contentFit="contain" nativeControls={false} />;
 }
 
 export default function App() {
@@ -218,6 +188,23 @@ export default function App() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [settingsLoading, setSettingsLoading] = useState(false);
 
+  // PROFILE
+  const [viewUserId, setViewUserId] = useState(null); // null = my own profile
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [bioText, setBioText] = useState("");
+  const [follows, setFollows] = useState([]);
+  const [followList, setFollowList] = useState(null); // "followers" | "following" | null
+  const [editDetails, setEditDetails] = useState(false);
+  const [draft, setDraft] = useState({});
+
+  // STORIES
+  const [stories, setStories] = useState([]);
+  const [viewer, setViewer] = useState(null); // { gi: group index, si: story index }
+  const [storyProgress, setStoryProgress] = useState(0);
+  const [viewed, setViewed] = useState({});
+  const [creating, setCreating] = useState(false);
+  const [sDraft, setSDraft] = useState({ mode: null, asset: null, text: "", bg: STORY_BGS[0] });
+
   const chatUserRef = useRef(null);
   const chatScrollRef = useRef(null);
 
@@ -231,10 +218,7 @@ export default function App() {
   const showMessage = (message, type = "info") => {
     setNotice(message);
     setNoticeType(type);
-
-    if (Platform.OS !== "web") {
-      Alert.alert("ShakilHub", message);
-    }
+    if (Platform.OS !== "web") Alert.alert("ShakilHub", message);
   };
 
   // AUTO HIDE NOTICE
@@ -244,9 +228,7 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [notice]);
 
-  useEffect(() => {
-    chatUserRef.current = chatUser;
-  }, [chatUser]);
+  useEffect(() => { chatUserRef.current = chatUser; }, [chatUser]);
 
   // AUTO CLOSE REACTION PICKER
   useEffect(() => {
@@ -258,50 +240,33 @@ export default function App() {
   // SESSION
   useEffect(() => {
     let mounted = true;
-
     const loadSession = async () => {
       const { data, error } = await supabase.auth.getSession();
-
       if (!mounted) return;
-
       if (error) showMessage(error.message, "error");
-
       setSession(data?.session ?? null);
       setAuthLoading(false);
     };
-
     loadSession();
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, newSession) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, newSession) => {
       if (mounted) setSession(newSession);
     });
-
-    return () => {
-      mounted = false;
-      subscription.unsubscribe();
-    };
+    return () => { mounted = false; subscription.unsubscribe(); };
   }, []);
 
   // LOAD DATA + REALTIME MESSAGES AFTER LOGIN
   useEffect(() => {
     if (!me) {
-      setPosts([]);
-      setLikes({});
-      setLikeCounts({});
-      setCommentCounts({});
-      setProfiles([]);
-      setAllMessages([]);
-      setNotifications([]);
-      setChatUser(null);
-      setShowMessenger(false);
+      setPosts([]); setLikes({}); setLikeCounts({}); setCommentCounts({});
+      setProfiles([]); setAllMessages([]); setNotifications([]);
+      setChatUser(null); setShowMessenger(false); setViewUserId(null); setFollows([]); setStories([]); setViewer(null);
       return;
     }
 
+    // create the profile row on first login (only name, so photos are never overwritten)
     supabase
       .from("profiles")
-      .upsert({ id: me, name: userName })
+      .upsert({ id: me, name: userName }, { onConflict: "id" })
       .then(({ error }) => {
         if (error) console.log("Profile save error:", error.message);
         fetchProfiles();
@@ -309,82 +274,80 @@ export default function App() {
 
     fetchPosts();
     fetchMessages();
+    fetchFollows();
+    fetchStories();
 
     const channel = supabase
       .channel("messages-" + me)
       .on(
         "postgres_changes",
-        {
-          event: "INSERT",
-          schema: "public",
-          table: "messages",
-          filter: `receiver_id=eq.${me}`,
-        },
+        { event: "INSERT", schema: "public", table: "messages", filter: `receiver_id=eq.${me}` },
         (payload) => {
           const message = payload.new;
           const chatOpen = chatUserRef.current?.id === message.sender_id;
-
           addMessage(chatOpen ? { ...message, read: true } : message);
-
           if (chatOpen) {
-            supabase
-              .from("messages")
-              .update({ read: true })
-              .eq("id", message.id)
-              .then(() => {});
+            supabase.from("messages").update({ read: true }).eq("id", message.id).then(() => {});
           }
         }
       )
       .subscribe();
 
-    return () => {
-      supabase.removeChannel(channel);
-    };
+    return () => { supabase.removeChannel(channel); };
   }, [me]);
 
   // REFRESH WHEN TAB CHANGES
   useEffect(() => {
     if (!me) return;
-
     if (activeTab === "friends" || showMessenger) fetchProfiles();
+    if (activeTab === "home") fetchStories();
     if (activeTab === "notifications") fetchNotifications();
   }, [activeTab, showMessenger]);
 
   // ---------- DERIVED DATA ----------
   const profileMap = useMemo(() => {
     const map = {};
-    profiles.forEach((p) => {
-      map[p.id] = p;
-    });
+    profiles.forEach((p) => { map[p.id] = p; });
     return map;
   }, [profiles]);
 
-  const otherPeople = useMemo(
-    () => profiles.filter((p) => p.id !== me),
-    [profiles, me]
-  );
+  // keep the bio box in sync with the saved bio
+  const myBio = profileMap[me]?.bio || "";
+  useEffect(() => { setBioText(myBio); }, [myBio]);
+
+  const avatarOf = (id) => profileMap[id]?.avatar_url || null;
+  const followersOf = (id) => follows.filter((f) => f.following_id === id).map((f) => f.follower_id);
+  const followingOf = (id) => follows.filter((f) => f.follower_id === id).map((f) => f.following_id);
+  const iFollow = (id) => follows.some((f) => f.follower_id === me && f.following_id === id);
+
+  const otherPeople = useMemo(() => profiles.filter((p) => p.id !== me), [profiles, me]);
+
+  const storyGroups = useMemo(() => {
+    const by = {};
+    stories.forEach((st) => { (by[st.user_id] = by[st.user_id] || []).push(st); });
+    return Object.entries(by)
+      .map(([uid, list]) => ({ uid, list, last: list[list.length - 1] }))
+      .sort(
+        (a, b) =>
+          (a.uid === me ? -1 : b.uid === me ? 1 : 0) ||
+          new Date(b.last.created_at) - new Date(a.last.created_at)
+      );
+  }, [stories, me]);
 
   const conversations = useMemo(() => {
     const latest = {};
-
     allMessages.forEach((m) => {
       const other = m.sender_id === me ? m.receiver_id : m.sender_id;
-      if (
-        !latest[other] ||
-        new Date(m.created_at) > new Date(latest[other].created_at)
-      ) {
+      if (!latest[other] || new Date(m.created_at) > new Date(latest[other].created_at)) {
         latest[other] = m;
       }
     });
-
     return Object.entries(latest)
       .map(([id, last]) => ({
         id,
         last,
         user: profileMap[id] || { id, name: "ShakilHub User" },
-        unread: allMessages.filter(
-          (m) => m.sender_id === id && m.receiver_id === me && !m.read
-        ).length,
+        unread: allMessages.filter((m) => m.sender_id === id && m.receiver_id === me && !m.read).length,
       }))
       .sort((a, b) => new Date(b.last.created_at) - new Date(a.last.created_at));
   }, [allMessages, profileMap, me]);
@@ -408,57 +371,36 @@ export default function App() {
   // ---------- DATA LOADERS ----------
   const fetchPosts = async () => {
     setPostsLoading(true);
-
     try {
       const { data: postData, error: postError } = await supabase
-        .from("posts")
-        .select("*")
-        .order("created_at", { ascending: false });
-
+        .from("posts").select("*").order("created_at", { ascending: false });
       if (postError) throw postError;
-
       setPosts(postData || []);
 
       const { data: likeData, error: likeError } = await supabase
-        .from("likes")
-        .select("post_id,user_id,reaction");
-
+        .from("likes").select("post_id,user_id,reaction");
       if (likeError) throw likeError;
 
       const myLikes = {};
       const counts = {};
       const stats = {};
-
       (likeData || []).forEach((item) => {
         const reaction = item.reaction || "like";
-
         counts[item.post_id] = (counts[item.post_id] || 0) + 1;
-
         if (!stats[item.post_id]) stats[item.post_id] = {};
-        stats[item.post_id][reaction] =
-          (stats[item.post_id][reaction] || 0) + 1;
-
-        if (item.user_id === me) {
-          myLikes[item.post_id] = reaction;
-        }
+        stats[item.post_id][reaction] = (stats[item.post_id][reaction] || 0) + 1;
+        if (item.user_id === me) myLikes[item.post_id] = reaction;
       });
-
       setLikes(myLikes);
       setLikeCounts(counts);
       setReactionStats(stats);
 
-      const { data: commentData, error: commentError } = await supabase
-        .from("comments")
-        .select("post_id");
-
+      const { data: commentData, error: commentError } = await supabase.from("comments").select("post_id");
       if (commentError) throw commentError;
-
       const commentTotal = {};
-
       (commentData || []).forEach((item) => {
         commentTotal[item.post_id] = (commentTotal[item.post_id] || 0) + 1;
       });
-
       setCommentCounts(commentTotal);
     } catch (error) {
       showMessage("Feed load হয়নি: " + error.message, "error");
@@ -468,86 +410,69 @@ export default function App() {
   };
 
   const fetchProfiles = async () => {
-    const { data, error } = await supabase
+    // try with photo columns first; fall back if the SQL migration was not run yet
+    let res = await supabase
       .from("profiles")
-      .select("id,name")
+      .select("id,name,avatar_url,cover_url,bio,lives_in,hometown,birthday,relationship,work,education,instagram,tiktok,youtube,linkedin,github")
       .order("name", { ascending: true });
-
-    if (error) {
-      console.log("Profiles load error:", error.message);
+    if (res.error) {
+      res = await supabase.from("profiles").select("id,name").order("name", { ascending: true });
+    }
+    if (res.error) {
+      console.log("Profiles load error:", res.error.message);
       return;
     }
-
-    setProfiles(data || []);
+    setProfiles(res.data || []);
   };
 
   const fetchMessages = async () => {
     const { data, error } = await supabase
-      .from("messages")
-      .select("*")
-      .order("created_at", { ascending: true });
-
-    if (error) {
-      console.log("Messages load error:", error.message);
-      return;
-    }
-
+      .from("messages").select("*").order("created_at", { ascending: true });
+    if (error) { console.log("Messages load error:", error.message); return; }
     setAllMessages(data || []);
+  };
+
+  const fetchFollows = async () => {
+    const { data, error } = await supabase.from("follows").select("follower_id,following_id");
+    if (error) { console.log("Follows load error:", error.message); return; }
+    setFollows(data || []);
+  };
+
+  const fetchStories = async () => {
+    const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    const { data, error } = await supabase
+      .from("stories").select("*").gte("created_at", since).order("created_at", { ascending: true });
+    if (error) { console.log("Stories load error:", error.message); return; }
+    setStories(data || []);
   };
 
   const fetchNotifications = async () => {
     try {
       const myPostIds = posts.filter((p) => p.user_id === me).map((p) => p.id);
-
-      if (myPostIds.length === 0) {
-        setNotifications([]);
-        return;
-      }
+      if (myPostIds.length === 0) { setNotifications([]); return; }
 
       const [commentResult, likeResult] = await Promise.all([
-        supabase
-          .from("comments")
-          .select("*")
-          .in("post_id", myPostIds)
-          .neq("user_id", me)
-          .order("created_at", { ascending: false })
-          .limit(30),
-        supabase
-          .from("likes")
-          .select("*")
-          .in("post_id", myPostIds)
-          .neq("user_id", me)
-          .limit(30),
+        supabase.from("comments").select("*").in("post_id", myPostIds).neq("user_id", me)
+          .order("created_at", { ascending: false }).limit(30),
+        supabase.from("likes").select("*").in("post_id", myPostIds).neq("user_id", me).limit(30),
       ]);
 
       const items = [];
-
       (commentResult.data || []).forEach((c) => {
-        items.push({
-          id: "c" + c.id,
-          type: "comment",
-          name: c.user_name || "Someone",
-          text: c.content,
-          created_at: c.created_at,
-        });
+        items.push({ id: "c" + c.id, type: "comment", name: c.user_name || "Someone", text: c.content, created_at: c.created_at });
       });
-
       (likeResult.data || []).forEach((l, index) => {
         items.push({
-          id: "l" + (l.id || index),
-          type: "like",
+          id: "l" + (l.id || index), type: "like",
           name: profileMap[l.user_id]?.name || "Someone",
-          text: l.reaction || "like",
-          created_at: l.created_at,
+          text: l.reaction || "like", created_at: l.created_at,
         });
       });
-
       items.sort(
         (a, b) =>
           (b.created_at ? new Date(b.created_at).getTime() : 0) -
           (a.created_at ? new Date(a.created_at).getTime() : 0)
       );
-
       setNotifications(items);
     } catch (error) {
       console.log("Notification error:", error.message);
@@ -557,54 +482,28 @@ export default function App() {
   // ---------- AUTH ----------
   const handleAuth = async () => {
     setNotice("");
-
     const cleanEmail = email.trim().toLowerCase();
 
-    if (!cleanEmail || !password.trim()) {
-      showMessage("Email এবং Password দিতে হবে", "error");
-      return;
-    }
-
-    if (mode === "signup" && !name.trim()) {
-      showMessage("তোমার নাম লিখো", "error");
-      return;
-    }
-
-    if (password.length < 6) {
-      showMessage("Password কমপক্ষে 6 অক্ষরের হতে হবে", "error");
-      return;
-    }
+    if (!cleanEmail || !password.trim()) { showMessage("Email এবং Password দিতে হবে", "error"); return; }
+    if (mode === "signup" && !name.trim()) { showMessage("তোমার নাম লিখো", "error"); return; }
+    if (password.length < 6) { showMessage("Password কমপক্ষে 6 অক্ষরের হতে হবে", "error"); return; }
 
     setLoading(true);
-
     try {
       if (mode === "signup") {
         const { data, error } = await supabase.auth.signUp({
-          email: cleanEmail,
-          password,
-          options: {
-            data: { full_name: name.trim() },
-          },
+          email: cleanEmail, password, options: { data: { full_name: name.trim() } },
         });
-
         if (error) throw error;
-
         if (data.session) {
           showMessage("Account তৈরি হয়েছে!", "success");
         } else {
-          showMessage(
-            "Gmail থেকে Verification Link দিয়ে Email Verify করো।",
-            "success"
-          );
+          showMessage("Gmail থেকে Verification Link দিয়ে Email Verify করো।", "success");
           setMode("login");
           setPassword("");
         }
       } else {
-        const { error } = await supabase.auth.signInWithPassword({
-          email: cleanEmail,
-          password,
-        });
-
+        const { error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
         if (error) throw error;
       }
     } catch (error) {
@@ -616,7 +515,6 @@ export default function App() {
 
   const handleLogout = async () => {
     setLoading(true);
-
     try {
       const { error } = await supabase.auth.signOut();
       if (error) throw error;
@@ -630,20 +528,11 @@ export default function App() {
   // ---------- MEDIA ----------
   const pickImage = async () => {
     try {
-      const permission =
-        await ImagePicker.requestMediaLibraryPermissionsAsync();
-
-      if (!permission.granted) {
-        showMessage("Photo select করতে Gallery permission দিতে হবে", "error");
-        return;
-      }
-
+      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) { showMessage("Photo select করতে Gallery permission দিতে হবে", "error"); return; }
       const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images"],
-        allowsEditing: false,
-        quality: 0.8,
+        mediaTypes: ["images"], allowsEditing: false, quality: 0.8,
       });
-
       if (!result.canceled && result.assets?.length) {
         setSelectedImage(result.assets[0]);
         setSelectedVideo(null);
@@ -655,32 +544,17 @@ export default function App() {
 
   const pickVideo = async () => {
     try {
-      const permission =
-        await ImagePicker.requestMediaLibraryPermissionsAsync();
-
-      if (!permission.granted) {
-        showMessage("Video select করতে Gallery permission দিতে হবে", "error");
-        return;
-      }
-
+      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) { showMessage("Video select করতে Gallery permission দিতে হবে", "error"); return; }
       const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["videos"],
-        allowsEditing: false,
-        quality: 1,
-        videoMaxDuration: 60,
+        mediaTypes: ["videos"], allowsEditing: false, quality: 1, videoMaxDuration: 60,
       });
-
       if (!result.canceled && result.assets?.length) {
         const asset = result.assets[0];
-
         if (asset.fileSize && asset.fileSize > MAX_VIDEO_MB * 1024 * 1024) {
-          showMessage(
-            "Video " + MAX_VIDEO_MB + "MB এর বেশি হতে পারবে না",
-            "error"
-          );
+          showMessage("Video " + MAX_VIDEO_MB + "MB এর বেশি হতে পারবে না", "error");
           return;
         }
-
         setSelectedVideo(asset);
         setSelectedImage(null);
       }
@@ -692,29 +566,234 @@ export default function App() {
   const uploadMedia = async (asset, type) => {
     const response = await fetch(asset.uri);
     const arrayBuffer = await response.arrayBuffer();
-
     const defaultMime = type === "video" ? "video/mp4" : "image/jpeg";
     const mime = asset.mimeType || defaultMime;
-
     const extension =
       asset.fileName?.split(".").pop()?.toLowerCase() ||
       mime.split("/")[1] ||
       (type === "video" ? "mp4" : "jpg");
-
     const filePath = `${me}/${Date.now()}.${extension}`;
 
     const { error } = await supabase.storage
       .from(BUCKET)
-      .upload(filePath, arrayBuffer, {
-        contentType: mime,
-        upsert: false,
-      });
-
+      .upload(filePath, arrayBuffer, { contentType: mime, upsert: false });
     if (error) throw error;
 
     const { data } = supabase.storage.from(BUCKET).getPublicUrl(filePath);
-
     return data.publicUrl;
+  };
+
+  // ---------- PROFILE ----------
+  const openProfile = (uid) => {
+    setViewUserId(uid === me ? null : uid);
+    setFollowList(null);
+    setEditDetails(false);
+    setActiveTab("menu");
+  };
+
+  const changePhoto = async (kind) => {
+    try {
+      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) { showMessage("Gallery permission দিতে হবে", "error"); return; }
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images"],
+        allowsEditing: true,
+        aspect: kind === "avatar" ? [1, 1] : [16, 6],
+        quality: 0.8,
+      });
+      if (result.canceled || !result.assets?.length) return;
+
+      setProfileBusy(true);
+      const url = await uploadMedia(result.assets[0], "image");
+
+      const { data: saved, error } = await supabase
+        .from("profiles")
+        .upsert(
+          { id: me, name: userName, ...(kind === "avatar" ? { avatar_url: url } : { cover_url: url }) },
+          { onConflict: "id" }
+        )
+        .select();
+      if (error) throw error;
+      if (!saved || saved.length === 0) {
+        throw new Error("Supabase এ save হয়নি (RLS policy বা column সমস্যা)");
+      }
+
+      setProfiles((prev) => {
+        const rest = prev.filter((x) => x.id !== me);
+        return [...rest, saved[0]];
+      });
+      await fetchProfiles();
+      showMessage(kind === "avatar" ? "Profile photo বদলানো হয়েছে!" : "Cover photo বদলানো হয়েছে!", "success");
+    } catch (error) {
+      showMessage("ছবি বদলানো যায়নি: " + error.message, "error");
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const saveBio = async () => {
+    if (bioText.trim() === myBio) return;
+    const { error } = await supabase.from("profiles").update({ bio: bioText.trim() }).eq("id", me);
+    if (error) showMessage("Bio save হয়নি: " + error.message, "error");
+    else fetchProfiles();
+  };
+
+  const saveDetails = async () => {
+    setProfileBusy(true);
+    try {
+      const payload = { id: me, name: userName };
+      [...DETAIL_FIELDS, ...CONTACT_FIELDS].forEach((f) => {
+        payload[f.key] = (draft[f.key] || "").trim() || null;
+      });
+      const { data: saved, error } = await supabase
+        .from("profiles").upsert(payload, { onConflict: "id" }).select();
+      if (error) throw error;
+      if (!saved || saved.length === 0) throw new Error("Supabase এ save হয়নি");
+      setProfiles((prev) => [...prev.filter((x) => x.id !== me), saved[0]]);
+      setEditDetails(false);
+      fetchProfiles();
+      showMessage("তোমার তথ্য save হয়েছে!", "success");
+    } catch (error) {
+      showMessage("Save করা যায়নি: " + error.message, "error");
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  // ---------- STORIES ----------
+  const curGroup = viewer ? storyGroups[viewer.gi] : null;
+  const curStory = curGroup ? curGroup.list[viewer.si] : null;
+
+  const openStory = (uid) => {
+    const gi = storyGroups.findIndex((g) => g.uid === uid);
+    if (gi < 0) return;
+    const firstUnseen = storyGroups[gi].list.findIndex((st) => !viewed[st.id]);
+    setViewer({ gi, si: firstUnseen >= 0 ? firstUnseen : 0 });
+  };
+  const closeStory = () => setViewer(null);
+  const nextStory = () =>
+    setViewer((v) => {
+      if (!v) return v;
+      const g = storyGroups[v.gi];
+      if (g && v.si < g.list.length - 1) return { gi: v.gi, si: v.si + 1 };
+      if (v.gi < storyGroups.length - 1) return { gi: v.gi + 1, si: 0 };
+      return null;
+    });
+  const prevStory = () =>
+    setViewer((v) => {
+      if (!v) return v;
+      if (v.si > 0) return { gi: v.gi, si: v.si - 1 };
+      if (v.gi > 0) return { gi: v.gi - 1, si: 0 };
+      return { gi: v.gi, si: 0 };
+    });
+
+  // auto-advance timer + progress bar
+  useEffect(() => {
+    if (!viewer || !curStory) return;
+    setViewed((prev) => (prev[curStory.id] ? prev : { ...prev, [curStory.id]: true }));
+    setStoryProgress(0);
+    const start = Date.now();
+    const t = setInterval(() => {
+      const pr = (Date.now() - start) / STORY_MS;
+      if (pr >= 1) { clearInterval(t); nextStory(); } else setStoryProgress(pr);
+    }, 60);
+    return () => clearInterval(t);
+  }, [viewer?.gi, viewer?.si, curStory?.id]);
+
+  const resetStoryDraft = () => setSDraft({ mode: null, asset: null, text: "", bg: STORY_BGS[0] });
+
+  const pickStoryMedia = async () => {
+    try {
+      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) { showMessage("Gallery permission দিতে হবে", "error"); return; }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images", "videos"], allowsEditing: false, quality: 0.8, videoMaxDuration: 30,
+      });
+      if (result.canceled || !result.assets?.length) return;
+      const a = result.assets[0];
+      if (a.fileSize && a.fileSize > MAX_VIDEO_MB * 1024 * 1024) {
+        showMessage("ফাইল " + MAX_VIDEO_MB + "MB এর বেশি হতে পারবে না", "error");
+        return;
+      }
+      setSDraft((d) => ({ ...d, mode: a.type === "video" ? "video" : "photo", asset: a }));
+    } catch (error) {
+      showMessage("Story মিডিয়া নেওয়া যায়নি: " + error.message, "error");
+    }
+  };
+
+  const shareStory = async () => {
+    const d = sDraft;
+    if (d.mode === "text" && !d.text.trim()) { showMessage("Story তে কিছু লিখো", "error"); return; }
+    if (d.mode !== "text" && !d.asset) { showMessage("ছবি বা ভিডিও বেছে নাও", "error"); return; }
+
+    setLoading(true);
+    try {
+      let image_url = null;
+      let video_url = null;
+      if (d.mode === "photo") image_url = await uploadMedia(d.asset, "image");
+      if (d.mode === "video") video_url = await uploadMedia(d.asset, "video");
+
+      const { data, error } = await supabase
+        .from("stories")
+        .insert({
+          user_id: me,
+          user_name: userName,
+          image_url,
+          video_url,
+          text_content: d.mode === "text" ? d.text.trim() : null,
+          bg_color: d.mode === "text" ? d.bg : null,
+        })
+        .select()
+        .single();
+      if (error) throw error;
+
+      setStories((prev) => [...prev, data]);
+      setCreating(false);
+      resetStoryDraft();
+      showMessage("তোমার Story শেয়ার হয়েছে!", "success");
+    } catch (error) {
+      showMessage("Story দেওয়া যায়নি: " + error.message, "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const deleteStory = async (id) => {
+    closeStory();
+    try {
+      const { error } = await supabase.from("stories").delete().eq("id", id).eq("user_id", me);
+      if (error) throw error;
+      setStories((prev) => prev.filter((st) => st.id !== id));
+    } catch (error) {
+      showMessage("Story মুছা যায়নি: " + error.message, "error");
+    }
+  };
+
+  const toggleFollow = async (targetId) => {
+    if (!me || targetId === me) return;
+    const already = follows.some((f) => f.follower_id === me && f.following_id === targetId);
+
+    setFollows((prev) =>
+      already
+        ? prev.filter((f) => !(f.follower_id === me && f.following_id === targetId))
+        : [...prev, { follower_id: me, following_id: targetId }]
+    );
+
+    try {
+      if (already) {
+        const { error } = await supabase.from("follows").delete()
+          .eq("follower_id", me).eq("following_id", targetId);
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.from("follows")
+          .insert({ follower_id: me, following_id: targetId });
+        if (error) throw error;
+      }
+    } catch (error) {
+      showMessage("Follow করা যায়নি: " + error.message, "error");
+      fetchFollows();
+    }
   };
 
   // ---------- POSTS ----------
@@ -723,42 +802,26 @@ export default function App() {
       showMessage("কিছু লিখো অথবা ছবি/ভিডিও নির্বাচন করো", "error");
       return;
     }
-
     if (!me) return;
 
     setLoading(true);
-
     try {
       let imageUrl = null;
       let videoUrl = null;
-
-      if (selectedImage) {
-        imageUrl = await uploadMedia(selectedImage, "image");
-      }
-
-      if (selectedVideo) {
-        videoUrl = await uploadMedia(selectedVideo, "video");
-      }
+      if (selectedImage) imageUrl = await uploadMedia(selectedImage, "image");
+      if (selectedVideo) videoUrl = await uploadMedia(selectedVideo, "video");
 
       const { data, error } = await supabase
         .from("posts")
-        .insert({
-          user_id: me,
-          user_name: userName,
-          content: postText.trim(),
-          image_url: imageUrl,
-          video_url: videoUrl,
-        })
+        .insert({ user_id: me, user_name: userName, content: postText.trim(), image_url: imageUrl, video_url: videoUrl })
         .select()
         .single();
-
       if (error) throw error;
 
       setPosts((previous) => [data, ...previous]);
       setPostText("");
       setSelectedImage(null);
       setSelectedVideo(null);
-
       showMessage("তোমার Post Publish হয়েছে!", "success");
     } catch (error) {
       showMessage("Post করা যায়নি: " + error.message, "error");
@@ -769,16 +832,9 @@ export default function App() {
 
   const deletePost = async (postId) => {
     setMenuPostId(null);
-
     try {
-      const { error } = await supabase
-        .from("posts")
-        .delete()
-        .eq("id", postId)
-        .eq("user_id", me);
-
+      const { error } = await supabase.from("posts").delete().eq("id", postId).eq("user_id", me);
       if (error) throw error;
-
       setPosts((previous) => previous.filter((p) => p.id !== postId));
       showMessage("Post মুছে ফেলা হয়েছে", "success");
     } catch (error) {
@@ -786,10 +842,8 @@ export default function App() {
     }
   };
 
-  // REACT TO A POST (like, love, haha, wow, sad, angry)
   const reactToPost = async (postId, reaction) => {
     if (!me) return;
-
     setPickerPostId(null);
 
     const current = likes[postId];
@@ -804,10 +858,7 @@ export default function App() {
 
     setLikeCounts((previous) => ({
       ...previous,
-      [postId]: Math.max(
-        0,
-        (previous[postId] || 0) + (removing ? -1 : current ? 0 : 1)
-      ),
+      [postId]: Math.max(0, (previous[postId] || 0) + (removing ? -1 : current ? 0 : 1)),
     }));
 
     setReactionStats((previous) => {
@@ -819,22 +870,11 @@ export default function App() {
 
     try {
       if (current) {
-        const { error } = await supabase
-          .from("likes")
-          .delete()
-          .eq("post_id", postId)
-          .eq("user_id", me);
-
+        const { error } = await supabase.from("likes").delete().eq("post_id", postId).eq("user_id", me);
         if (error) throw error;
       }
-
       if (!removing) {
-        const { error } = await supabase.from("likes").insert({
-          post_id: postId,
-          user_id: me,
-          reaction,
-        });
-
+        const { error } = await supabase.from("likes").insert({ post_id: postId, user_id: me, reaction });
         if (error) throw error;
       }
     } catch (error) {
@@ -843,23 +883,14 @@ export default function App() {
     }
   };
 
-  // QUICK TAP ON LIKE BUTTON
   const toggleLike = (postId) => reactToPost(postId, likes[postId] || "like");
 
   const loadComments = async (postId) => {
     try {
       const { data, error } = await supabase
-        .from("comments")
-        .select("*")
-        .eq("post_id", postId)
-        .order("created_at", { ascending: true });
-
+        .from("comments").select("*").eq("post_id", postId).order("created_at", { ascending: true });
       if (error) throw error;
-
-      setComments((previous) => ({
-        ...previous,
-        [postId]: data || [],
-      }));
+      setComments((previous) => ({ ...previous, [postId]: data || [] }));
     } catch (error) {
       showMessage("Comment load হয়নি: " + error.message, "error");
     }
@@ -867,92 +898,47 @@ export default function App() {
 
   const toggleComments = async (postId) => {
     const isOpen = !!expandedComments[postId];
-
-    setExpandedComments((previous) => ({
-      ...previous,
-      [postId]: !isOpen,
-    }));
-
-    if (!isOpen) {
-      await loadComments(postId);
-    }
+    setExpandedComments((previous) => ({ ...previous, [postId]: !isOpen }));
+    if (!isOpen) await loadComments(postId);
   };
 
   const addComment = async (postId) => {
     const content = commentInputs[postId]?.trim();
+    if (!content) { showMessage("Comment লিখো", "error"); return; }
 
-    if (!content) {
-      showMessage("Comment লিখো", "error");
-      return;
-    }
-
-    setCommentLoading((previous) => ({
-      ...previous,
-      [postId]: true,
-    }));
-
+    setCommentLoading((previous) => ({ ...previous, [postId]: true }));
     try {
-      const { error } = await supabase.from("comments").insert({
-        post_id: postId,
-        user_id: me,
-        user_name: userName,
-        content,
-      });
-
+      const { error } = await supabase
+        .from("comments")
+        .insert({ post_id: postId, user_id: me, user_name: userName, content });
       if (error) throw error;
 
-      setCommentInputs((previous) => ({
-        ...previous,
-        [postId]: "",
-      }));
-
+      setCommentInputs((previous) => ({ ...previous, [postId]: "" }));
       await loadComments(postId);
-
-      setCommentCounts((previous) => ({
-        ...previous,
-        [postId]: (previous[postId] || 0) + 1,
-      }));
+      setCommentCounts((previous) => ({ ...previous, [postId]: (previous[postId] || 0) + 1 }));
     } catch (error) {
       showMessage("Comment করা যায়নি: " + error.message, "error");
     } finally {
-      setCommentLoading((previous) => ({
-        ...previous,
-        [postId]: false,
-      }));
+      setCommentLoading((previous) => ({ ...previous, [postId]: false }));
     }
   };
 
   // ---------- MESSENGER ----------
   const addMessage = (message) => {
     setAllMessages((previous) =>
-      previous.some((m) => m.id === message.id)
-        ? previous
-        : [...previous, message]
+      previous.some((m) => m.id === message.id) ? previous : [...previous, message]
     );
   };
 
   const markRead = (otherId) => {
-    const hasUnread = allMessages.some(
-      (m) => m.sender_id === otherId && m.receiver_id === me && !m.read
-    );
-
+    const hasUnread = allMessages.some((m) => m.sender_id === otherId && m.receiver_id === me && !m.read);
     if (!hasUnread) return;
 
     setAllMessages((previous) =>
-      previous.map((m) =>
-        m.sender_id === otherId && m.receiver_id === me
-          ? { ...m, read: true }
-          : m
-      )
+      previous.map((m) => (m.sender_id === otherId && m.receiver_id === me ? { ...m, read: true } : m))
     );
-
-    supabase
-      .from("messages")
-      .update({ read: true })
-      .eq("sender_id", otherId)
-      .eq("receiver_id", me)
-      .eq("read", false)
-      .then(() => {});
+    supabase.from("messages").update({ read: true })
+      .eq("sender_id", otherId).eq("receiver_id", me).eq("read", false).then(() => {});
   };
 
   const openChat = (user) => {
@@ -963,19 +949,12 @@ export default function App() {
 
   const sendMessage = async () => {
     const content = chatInput.trim();
-
     if (!content || !chatUser || !me) return;
-
     setChatInput("");
 
     const { data, error } = await supabase
       .from("messages")
-      .insert({
-        sender_id: me,
-        receiver_id: chatUser.id,
-        content,
-        read: false,
-      })
+      .insert({ sender_id: me, receiver_id: chatUser.id, content, read: false })
       .select()
       .single();
 
@@ -984,30 +963,19 @@ export default function App() {
       showMessage("Message পাঠানো যায়নি: " + error.message, "error");
       return;
     }
-
     addMessage(data);
   };
 
   // ---------- SETTINGS ----------
   const saveName = async () => {
     const clean = newName.trim();
-
-    if (!clean) {
-      showMessage("নতুন নাম লিখো", "error");
-      return;
-    }
+    if (!clean) { showMessage("নতুন নাম লিখো", "error"); return; }
 
     setSettingsLoading(true);
-
     try {
-      const { error } = await supabase.auth.updateUser({
-        data: { full_name: clean },
-      });
-
+      const { error } = await supabase.auth.updateUser({ data: { full_name: clean } });
       if (error) throw error;
-
       await supabase.from("profiles").update({ name: clean }).eq("id", me);
-
       setNewName("");
       fetchProfiles();
       showMessage("নাম বদলানো হয়েছে!", "success");
@@ -1019,25 +987,13 @@ export default function App() {
   };
 
   const changePassword = async () => {
-    if (newPassword.length < 6) {
-      showMessage("Password কমপক্ষে 6 অক্ষরের হতে হবে", "error");
-      return;
-    }
-
-    if (newPassword !== confirmPassword) {
-      showMessage("দুটি Password মিলছে না", "error");
-      return;
-    }
+    if (newPassword.length < 6) { showMessage("Password কমপক্ষে 6 অক্ষরের হতে হবে", "error"); return; }
+    if (newPassword !== confirmPassword) { showMessage("দুটি Password মিলছে না", "error"); return; }
 
     setSettingsLoading(true);
-
     try {
-      const { error } = await supabase.auth.updateUser({
-        password: newPassword,
-      });
-
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
       if (error) throw error;
-
       setNewPassword("");
       setConfirmPassword("");
       showMessage("Password বদলানো হয়েছে!", "success");
@@ -1051,22 +1007,16 @@ export default function App() {
   // ---------- HELPERS ----------
   const formatDate = (date) => {
     if (!date) return "Just now";
-
     const difference = Date.now() - new Date(date).getTime();
-
     if (difference < 60000) return "Just now";
     if (difference < 3600000) return Math.floor(difference / 60000) + "m";
     if (difference < 86400000) return Math.floor(difference / 3600000) + "h";
     if (difference < 604800000) return Math.floor(difference / 86400000) + "d";
-
     return new Date(date).toLocaleDateString();
   };
 
   const formatClock = (date) =>
-    new Date(date).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    new Date(date).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
   const noticeBar = notice ? (
     <TouchableOpacity
@@ -1089,20 +1039,21 @@ export default function App() {
       .filter(Boolean);
     const likeTotal = likeCounts[post.id] || 0;
     const commentTotal = commentCounts[post.id] || 0;
+    const posterName = profileMap[post.user_id]?.name || post.user_name || "ShakilHub User";
 
     return (
       <View key={post.id} style={styles.postCard}>
         <View style={styles.postHeader}>
-          <Avatar name={post.user_name} />
+          <TouchableOpacity onPress={() => openProfile(post.user_id)}>
+            <Avatar name={posterName} uri={avatarOf(post.user_id)} />
+          </TouchableOpacity>
 
           <View style={styles.postUserInfo}>
-            <Text style={styles.postUserName}>
-              {post.user_name || "ShakilHub User"}
-            </Text>
+            <TouchableOpacity onPress={() => openProfile(post.user_id)}>
+              <Text style={styles.postUserName}>{posterName}</Text>
+            </TouchableOpacity>
             <View style={styles.postMetaRow}>
-              <Text style={styles.postTime}>
-                {formatDate(post.created_at)} ·{" "}
-              </Text>
+              <Text style={styles.postTime}>{formatDate(post.created_at)} · </Text>
               <Ionicons name="earth" size={12} color="#65676B" />
             </View>
           </View>
@@ -1110,9 +1061,7 @@ export default function App() {
           {mine ? (
             <TouchableOpacity
               style={styles.moreButton}
-              onPress={() =>
-                setMenuPostId(menuPostId === post.id ? null : post.id)
-              }
+              onPress={() => setMenuPostId(menuPostId === post.id ? null : post.id)}
             >
               <Ionicons name="ellipsis-horizontal" size={22} color="#65676B" />
             </TouchableOpacity>
@@ -1120,45 +1069,23 @@ export default function App() {
         </View>
 
         {menuPostId === post.id ? (
-          <TouchableOpacity
-            style={styles.menuRow}
-            onPress={() => deletePost(post.id)}
-          >
+          <TouchableOpacity style={styles.menuRow} onPress={() => deletePost(post.id)}>
             <Ionicons name="trash-outline" size={20} color="#E41E3F" />
             <Text style={styles.menuRowText}>Delete post</Text>
           </TouchableOpacity>
         ) : null}
 
-        {post.content ? (
-          <Text style={styles.postContent}>{post.content}</Text>
-        ) : null}
-
-        {post.image_url ? (
-          <PostImage uri={post.image_url} />
-        ) : null}
-
-        {post.video_url ? (
-          <PostVideo
-            uri={post.video_url}
-            style={styles.postVideo}
-            autoSize
-          />
-        ) : null}
+        {post.content ? <Text style={styles.postContent}>{post.content}</Text> : null}
+        {post.image_url ? <PostImage uri={post.image_url} /> : null}
+        {post.video_url ? <PostVideo uri={post.video_url} style={styles.postVideo} autoSize /> : null}
 
         <View style={styles.fbActionBar}>
           <View style={styles.fbActionLeft}>
             <View style={styles.likeWrap}>
               {pickerPostId === post.id ? (
-                <Pressable
-                  style={styles.reactionPicker}
-                  onHoverOut={() => setPickerPostId(null)}
-                >
+                <Pressable style={styles.reactionPicker} onHoverOut={() => setPickerPostId(null)}>
                   {REACTIONS.map((r) => (
-                    <TouchableOpacity
-                      key={r.key}
-                      style={styles.reactionOption}
-                      onPress={() => reactToPost(post.id, r.key)}
-                    >
+                    <TouchableOpacity key={r.key} style={styles.reactionOption} onPress={() => reactToPost(post.id, r.key)}>
                       <Text style={styles.reactionEmoji}>{r.emoji}</Text>
                     </TouchableOpacity>
                   ))}
@@ -1175,37 +1102,20 @@ export default function App() {
                 {myReaction ? (
                   <Text style={styles.myReactionEmoji}>{myReaction.emoji}</Text>
                 ) : (
-                  <Ionicons
-                    name="thumbs-up-outline"
-                    size={22}
-                    color="#65676B"
-                  />
+                  <Ionicons name="thumbs-up-outline" size={22} color="#65676B" />
                 )}
-                <Text
-                  style={[
-                    styles.fbCount,
-                    myReaction && { color: myReaction.color },
-                  ]}
-                >
+                <Text style={[styles.fbCount, myReaction && { color: myReaction.color }]}>
                   {myReaction ? myReaction.label : "Like"}
                 </Text>
               </Pressable>
             </View>
 
-            <TouchableOpacity
-              style={styles.fbAction}
-              onPress={() => toggleComments(post.id)}
-            >
+            <TouchableOpacity style={styles.fbAction} onPress={() => toggleComments(post.id)}>
               <Ionicons name="chatbubble-outline" size={21} color="#65676B" />
-              <Text style={styles.fbCount}>
-                {commentTotal > 0 ? commentTotal : "Comment"}
-              </Text>
+              <Text style={styles.fbCount}>{commentTotal > 0 ? commentTotal : "Comment"}</Text>
             </TouchableOpacity>
 
-            <TouchableOpacity
-              style={styles.fbAction}
-              onPress={() => showMessage("Share feature শীঘ্রই আসছে!")}
-            >
+            <TouchableOpacity style={styles.fbAction} onPress={() => showMessage("Share feature শীঘ্রই আসছে!")}>
               <Ionicons name="arrow-redo-outline" size={22} color="#65676B" />
               <Text style={styles.fbCount}>Share</Text>
             </TouchableOpacity>
@@ -1214,19 +1124,14 @@ export default function App() {
           {likeTotal > 0 ? (
             <View style={styles.reactionSummary}>
               <View style={styles.reactionIcons}>
-                {(topReactions.length ? topReactions : [REACTIONS[0]]).map(
-                  (r, index) => (
-                    <View
-                      key={r.key}
-                      style={[
-                        styles.reactionIconCircle,
-                        { marginLeft: index === 0 ? 0 : -6, zIndex: 3 - index },
-                      ]}
-                    >
-                      <Text style={styles.reactionIconText}>{r.emoji}</Text>
-                    </View>
-                  )
-                )}
+                {(topReactions.length ? topReactions : [REACTIONS[0]]).map((r, index) => (
+                  <View
+                    key={r.key}
+                    style={[styles.reactionIconCircle, { marginLeft: index === 0 ? 0 : -6, zIndex: 3 - index }]}
+                  >
+                    <Text style={styles.reactionIconText}>{r.emoji}</Text>
+                  </View>
+                ))}
               </View>
               <Text style={styles.fbCount}>{likeTotal}</Text>
             </View>
@@ -1237,40 +1142,30 @@ export default function App() {
           <View style={styles.commentsBox}>
             {(comments[post.id] || []).map((comment) => (
               <View key={comment.id} style={styles.commentRow}>
-                <Avatar name={comment.user_name} size={32} />
+                <Avatar name={comment.user_name} size={32} uri={avatarOf(comment.user_id)} />
                 <View style={styles.commentBubbleWrap}>
                   <View style={styles.commentItem}>
                     <Text style={styles.commentUser}>{comment.user_name}</Text>
                     <Text style={styles.commentContent}>{comment.content}</Text>
                   </View>
-                  <Text style={styles.commentDate}>
-                    {formatDate(comment.created_at)}
-                  </Text>
+                  <Text style={styles.commentDate}>{formatDate(comment.created_at)}</Text>
                 </View>
               </View>
             ))}
 
             {(comments[post.id] || []).length === 0 ? (
-              <Text style={styles.noComments}>
-                এখনো কোনো Comment নেই। প্রথম Comment টি তুমি করো!
-              </Text>
+              <Text style={styles.noComments}>এখনো কোনো Comment নেই। প্রথম Comment টি তুমি করো!</Text>
             ) : null}
 
             <View style={styles.commentInputRow}>
-              <Avatar name={userName} size={32} />
+              <Avatar name={userName} size={32} uri={avatarOf(me)} />
               <TextInput
                 style={styles.commentInput}
                 placeholder="Write a comment..."
                 placeholderTextColor="#65676B"
                 value={commentInputs[post.id] || ""}
-                onChangeText={(value) =>
-                  setCommentInputs((previous) => ({
-                    ...previous,
-                    [post.id]: value,
-                  }))
-                }
+                onChangeText={(value) => setCommentInputs((previous) => ({ ...previous, [post.id]: value }))}
               />
-
               <TouchableOpacity
                 style={styles.commentSend}
                 onPress={() => addComment(post.id)}
@@ -1289,6 +1184,235 @@ export default function App() {
     );
   };
 
+  // ---------- PROFILE SCREEN ----------
+  const renderProfile = () => {
+    const uid = viewUserId || me;
+    const isMe = uid === me;
+    const p = profileMap[uid] || {};
+    const pName = isMe ? userName : p.name || "ShakilHub User";
+    const list = posts.filter((x) => x.user_id === uid);
+    const hasDetails = [...DETAIL_FIELDS, ...CONTACT_FIELDS].some((f) => p[f.key]);
+    const followerIds = followersOf(uid);
+    const followingIds = followingOf(uid);
+    const panelIds = followList === "followers" ? followerIds : followList === "following" ? followingIds : [];
+
+    return (
+      <>
+        {!isMe ? (
+          <TouchableOpacity style={styles.profileBack} onPress={() => setViewUserId(null)}>
+            <Ionicons name="arrow-back" size={22} color={BLUE} />
+            <Text style={styles.profileBackText}>Back</Text>
+          </TouchableOpacity>
+        ) : null}
+
+        <View style={styles.profileTop}>
+          {p.cover_url ? (
+            <Image source={{ uri: p.cover_url }} style={styles.coverImage} resizeMode="cover" />
+          ) : (
+            <View style={[styles.coverImage, { backgroundColor: "#B8C2D8" }]} />
+          )}
+
+          {isMe ? (
+            <TouchableOpacity style={styles.coverCam} onPress={() => changePhoto("cover")} disabled={profileBusy}>
+              <Ionicons name="camera" size={20} color="#fff" />
+            </TouchableOpacity>
+          ) : null}
+
+          <View style={styles.avatarWrap} pointerEvents="box-none">
+            <View style={styles.avatarRing}>
+              <Avatar name={pName} size={112} uri={p.avatar_url} />
+            </View>
+            {isMe ? (
+              <TouchableOpacity style={styles.avatarCam} onPress={() => changePhoto("avatar")} disabled={profileBusy}>
+                <Ionicons name="camera" size={18} color="#050505" />
+              </TouchableOpacity>
+            ) : null}
+          </View>
+
+          {profileBusy ? <ActivityIndicator style={styles.profileSpinner} color="#fff" /> : null}
+        </View>
+
+        <View style={styles.profileInfo}>
+          <Text style={styles.profileName}>{pName}</Text>
+
+          <View style={styles.followRow}>
+            <TouchableOpacity onPress={() => setFollowList(followList === "followers" ? null : "followers")}>
+              <Text style={styles.followText}>{followerIds.length} followers</Text>
+            </TouchableOpacity>
+            <Text style={styles.followDot}>•</Text>
+            <TouchableOpacity onPress={() => setFollowList(followList === "following" ? null : "following")}>
+              <Text style={styles.followText}>{followingIds.length} following</Text>
+            </TouchableOpacity>
+          </View>
+
+          {isMe ? (
+            <TextInput
+              style={styles.bioInput}
+              placeholder="Bio লিখো..."
+              placeholderTextColor="#65676B"
+              value={bioText}
+              onChangeText={setBioText}
+              onBlur={saveBio}
+              maxLength={150}
+              multiline
+            />
+          ) : p.bio ? (
+            <Text style={styles.bioText}>{p.bio}</Text>
+          ) : null}
+
+          <Text style={styles.profileStat}>
+            {list.length} {list.length === 1 ? "post" : "posts"}
+          </Text>
+          {isMe ? <Text style={styles.profileEmail}>{session.user.email}</Text> : null}
+
+          {!isMe ? (
+            <View style={[styles.personButtons, { alignSelf: "stretch", marginTop: 12 }]}>
+              <TouchableOpacity
+                style={iFollow(uid) ? styles.secondaryBtn : styles.primaryBtn}
+                onPress={() => toggleFollow(uid)}
+              >
+                <Text style={iFollow(uid) ? styles.secondaryBtnText : styles.primaryBtnText}>
+                  {iFollow(uid) ? "Following" : "Follow"}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.secondaryBtn} onPress={() => openChat({ id: uid, name: pName })}>
+                <Text style={styles.secondaryBtnText}>Message</Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
+        </View>
+
+        {isMe || hasDetails ? (
+          <View style={styles.settingsCard}>
+            <View style={styles.followHead}>
+              <Text style={styles.settingsHeading}>Personal details</Text>
+              {isMe ? (
+                <TouchableOpacity
+                  onPress={() => {
+                    if (editDetails) setEditDetails(false);
+                    else {
+                      const d = {};
+                      [...DETAIL_FIELDS, ...CONTACT_FIELDS].forEach((f) => { d[f.key] = p[f.key] || ""; });
+                      setDraft(d);
+                      setEditDetails(true);
+                    }
+                  }}
+                >
+                  <Ionicons name={editDetails ? "close" : "create-outline"} size={22} color="#65676B" />
+                </TouchableOpacity>
+              ) : null}
+            </View>
+
+            {isMe && editDetails ? (
+              <>
+                {[...DETAIL_FIELDS, ...CONTACT_FIELDS].map((f) => (
+                  <View key={f.key}>
+                    <Text style={styles.detailLabel}>{f.label}</Text>
+                    <TextInput
+                      style={styles.settingsInput}
+                      placeholder={f.ph}
+                      placeholderTextColor="#8A8D91"
+                      value={draft[f.key] || ""}
+                      onChangeText={(v) => setDraft((prev) => ({ ...prev, [f.key]: v }))}
+                      autoCapitalize={CONTACT_FIELDS.includes(f) ? "none" : "sentences"}
+                    />
+                  </View>
+                ))}
+                <TouchableOpacity style={styles.primaryBtnWide} onPress={saveDetails} disabled={profileBusy}>
+                  {profileBusy ? <ActivityIndicator color="#fff" size="small" /> : <Text style={styles.primaryBtnText}>Save details</Text>}
+                </TouchableOpacity>
+              </>
+            ) : (
+              <>
+                {DETAIL_FIELDS.filter((f) => p[f.key]).map((f) => (
+                  <View key={f.key} style={styles.detailRow}>
+                    <Ionicons name={f.icon} size={22} color="#65676B" />
+                    <Text style={styles.detailText}>{f.prefix + p[f.key]}</Text>
+                  </View>
+                ))}
+
+                {CONTACT_FIELDS.some((f) => p[f.key]) ? (
+                  <>
+                    <Text style={styles.detailSub}>Contact info</Text>
+                    {CONTACT_FIELDS.filter((f) => p[f.key]).map((f) => (
+                      <TouchableOpacity
+                        key={f.key}
+                        style={styles.detailRow}
+                        onPress={() => Linking.openURL(linkFor(f.key, p[f.key]))}
+                      >
+                        <Ionicons name={f.icon} size={22} color="#65676B" />
+                        <Text style={[styles.detailText, styles.detailLink]}>{p[f.key]}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </>
+                ) : null}
+
+                {!hasDetails ? (
+                  <Text style={styles.emptyText}>এখনো কোনো তথ্য দেওয়া হয়নি। ✏️ চেপে তথ্য যোগ করো।</Text>
+                ) : null}
+              </>
+            )}
+          </View>
+        ) : null}
+
+        {followList ? (
+          <View style={styles.section}>
+            <View style={styles.followHead}>
+              <Text style={styles.sectionTitle}>{followList === "followers" ? "Followers" : "Following"}</Text>
+              <TouchableOpacity onPress={() => setFollowList(null)}>
+                <Ionicons name="close" size={24} color="#65676B" />
+              </TouchableOpacity>
+            </View>
+
+            {panelIds.length === 0 ? (
+              <Text style={styles.emptyText}>
+                {followList === "followers" ? "এখনো কেউ Follow করেনি।" : "এখনো কাউকে Follow করা হয়নি।"}
+              </Text>
+            ) : (
+              panelIds.map((id) => {
+                const u = profileMap[id] || { id, name: "ShakilHub User" };
+                return (
+                  <View key={id} style={styles.personRow}>
+                    <TouchableOpacity onPress={() => openProfile(id)}>
+                      <Avatar name={u.name} size={48} uri={u.avatar_url} />
+                    </TouchableOpacity>
+                    <View style={styles.personInfo}>
+                      <TouchableOpacity onPress={() => openProfile(id)}>
+                        <Text style={styles.personName}>{u.name}</Text>
+                      </TouchableOpacity>
+                    </View>
+                    {id !== me ? (
+                      <TouchableOpacity
+                        style={iFollow(id) ? styles.followBtnOff : styles.followBtnOn}
+                        onPress={() => toggleFollow(id)}
+                      >
+                        <Text style={iFollow(id) ? styles.secondaryBtnText : styles.primaryBtnText}>
+                          {iFollow(id) ? "Following" : "Follow"}
+                        </Text>
+                      </TouchableOpacity>
+                    ) : null}
+                  </View>
+                );
+              })
+            )}
+          </View>
+        ) : null}
+
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>{isMe ? "Your posts" : "Posts"}</Text>
+        </View>
+
+        {list.length === 0 ? (
+          <View style={styles.emptyFeed}>
+            <Text style={styles.emptyText}>এখনো কোনো Post নেই।</Text>
+          </View>
+        ) : (
+          list.map(renderPost)
+        )}
+      </>
+    );
+  };
+
   // ---------- LOADING ----------
   if (authLoading) {
     return (
@@ -1304,49 +1428,26 @@ export default function App() {
     return (
       <View style={styles.authContainer}>
         <StatusBar barStyle="dark-content" />
-
-        <ScrollView
-          contentContainerStyle={styles.authScroll}
-          keyboardShouldPersistTaps="handled"
-        >
+        <ScrollView contentContainerStyle={styles.authScroll} keyboardShouldPersistTaps="handled">
           <Text style={styles.authLogo}>
             Shakil<Text style={styles.logoHub}>Hub</Text>
           </Text>
-
           <Text style={styles.tagline}>Connect, Share & Grow 🌎</Text>
 
           <View style={styles.authCard}>
-            <Text style={styles.authTitle}>
-              {mode === "login" ? "Welcome Back!" : "Create Account"}
-            </Text>
-
+            <Text style={styles.authTitle}>{mode === "login" ? "Welcome Back!" : "Create Account"}</Text>
             <Text style={styles.authSubtitle}>
-              {mode === "login"
-                ? "Login to your ShakilHub account"
-                : "Join the ShakilHub community"}
+              {mode === "login" ? "Login to your ShakilHub account" : "Join the ShakilHub community"}
             </Text>
 
             {notice ? (
-              <Text
-                style={[
-                  styles.notice,
-                  noticeType === "error"
-                    ? styles.errorNotice
-                    : styles.successNotice,
-                ]}
-              >
+              <Text style={[styles.notice, noticeType === "error" ? styles.errorNotice : styles.successNotice]}>
                 {notice}
               </Text>
             ) : null}
 
             {mode === "signup" && (
-              <TextInput
-                style={styles.input}
-                placeholder="Full Name"
-                value={name}
-                onChangeText={setName}
-                autoCapitalize="words"
-              />
+              <TextInput style={styles.input} placeholder="Full Name" value={name} onChangeText={setName} autoCapitalize="words" />
             )}
 
             <TextInput
@@ -1359,39 +1460,22 @@ export default function App() {
               autoCorrect={false}
             />
 
-            <TextInput
-              style={styles.input}
-              placeholder="Password"
-              value={password}
-              onChangeText={setPassword}
-              secureTextEntry
-            />
+            <TextInput style={styles.input} placeholder="Password" value={password} onChangeText={setPassword} secureTextEntry />
 
-            <TouchableOpacity
-              style={styles.loginButton}
-              onPress={handleAuth}
-              disabled={loading}
-            >
+            <TouchableOpacity style={styles.loginButton} onPress={handleAuth} disabled={loading}>
               {loading ? (
                 <ActivityIndicator color="#fff" />
               ) : (
-                <Text style={styles.buttonText}>
-                  {mode === "login" ? "Login" : "Sign Up"}
-                </Text>
+                <Text style={styles.buttonText}>{mode === "login" ? "Login" : "Sign Up"}</Text>
               )}
             </TouchableOpacity>
 
             <TouchableOpacity
               style={styles.switchButton}
-              onPress={() => {
-                setNotice("");
-                setMode(mode === "login" ? "signup" : "login");
-              }}
+              onPress={() => { setNotice(""); setMode(mode === "login" ? "signup" : "login"); }}
             >
               <Text style={styles.switchText}>
-                {mode === "login"
-                  ? "Create New Account"
-                  : "Already have an account? Login"}
+                {mode === "login" ? "Create New Account" : "Already have an account? Login"}
               </Text>
             </TouchableOpacity>
           </View>
@@ -1405,24 +1489,15 @@ export default function App() {
   // ---------- MESSENGER: CHAT ROOM ----------
   if (showMessenger && chatUser) {
     return (
-      <KeyboardAvoidingView
-        style={styles.app}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-      >
+      <KeyboardAvoidingView style={styles.app} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <StatusBar barStyle="dark-content" />
-
         <View style={styles.messengerWrap}>
           <View style={styles.chatHeader}>
-            <TouchableOpacity
-              style={styles.backButton}
-              onPress={() => setChatUser(null)}
-            >
+            <TouchableOpacity style={styles.backButton} onPress={() => setChatUser(null)}>
               <Ionicons name="arrow-back" size={24} color={BLUE} />
             </TouchableOpacity>
-            <Avatar name={chatUser.name} size={38} />
-            <Text style={styles.chatTitle} numberOfLines={1}>
-              {chatUser.name}
-            </Text>
+            <Avatar name={chatUser.name} size={38} uri={avatarOf(chatUser.id)} />
+            <Text style={styles.chatTitle} numberOfLines={1}>{chatUser.name}</Text>
           </View>
 
           {noticeBar}
@@ -1431,44 +1506,23 @@ export default function App() {
             ref={chatScrollRef}
             style={styles.chatScroll}
             contentContainerStyle={styles.chatContent}
-            onContentSizeChange={() =>
-              chatScrollRef.current?.scrollToEnd({ animated: false })
-            }
+            onContentSizeChange={() => chatScrollRef.current?.scrollToEnd({ animated: false })}
           >
             {chatMessages.length === 0 ? (
               <View style={styles.chatEmpty}>
-                <Avatar name={chatUser.name} size={72} />
+                <Avatar name={chatUser.name} size={72} uri={avatarOf(chatUser.id)} />
                 <Text style={styles.chatEmptyName}>{chatUser.name}</Text>
-                <Text style={styles.emptyText}>
-                  একটি মেসেজ পাঠিয়ে কথা শুরু করো।
-                </Text>
+                <Text style={styles.emptyText}>একটি মেসেজ পাঠিয়ে কথা শুরু করো।</Text>
               </View>
             ) : null}
 
             {chatMessages.map((m) => {
               const mine = m.sender_id === me;
-
               return (
-                <View
-                  key={m.id}
-                  style={[styles.bubbleRow, mine && styles.bubbleRowMine]}
-                >
-                  <View
-                    style={[
-                      styles.bubble,
-                      mine ? styles.bubbleMine : styles.bubbleTheirs,
-                    ]}
-                  >
-                    <Text
-                      style={[styles.bubbleText, mine && styles.bubbleTextMine]}
-                    >
-                      {m.content}
-                    </Text>
-                    <Text
-                      style={[styles.bubbleTime, mine && styles.bubbleTimeMine]}
-                    >
-                      {formatClock(m.created_at)}
-                    </Text>
+                <View key={m.id} style={[styles.bubbleRow, mine && styles.bubbleRowMine]}>
+                  <View style={[styles.bubble, mine ? styles.bubbleMine : styles.bubbleTheirs]}>
+                    <Text style={[styles.bubbleText, mine && styles.bubbleTextMine]}>{m.content}</Text>
+                    <Text style={[styles.bubbleTime, mine && styles.bubbleTimeMine]}>{formatClock(m.created_at)}</Text>
                   </View>
                 </View>
               );
@@ -1499,13 +1553,9 @@ export default function App() {
     return (
       <View style={styles.app}>
         <StatusBar barStyle="dark-content" />
-
         <View style={styles.messengerWrap}>
           <View style={styles.chatHeader}>
-            <TouchableOpacity
-              style={styles.backButton}
-              onPress={() => setShowMessenger(false)}
-            >
+            <TouchableOpacity style={styles.backButton} onPress={() => setShowMessenger(false)}>
               <Ionicons name="arrow-back" size={24} color={BLUE} />
             </TouchableOpacity>
             <Text style={styles.messengerTitle}>Messenger</Text>
@@ -1515,21 +1565,11 @@ export default function App() {
 
           <ScrollView>
             {otherPeople.length > 0 ? (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                style={styles.peopleStrip}
-              >
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.peopleStrip}>
                 {otherPeople.map((p) => (
-                  <TouchableOpacity
-                    key={p.id}
-                    style={styles.peopleItem}
-                    onPress={() => openChat(p)}
-                  >
-                    <Avatar name={p.name} size={56} />
-                    <Text style={styles.peopleName} numberOfLines={1}>
-                      {p.name}
-                    </Text>
+                  <TouchableOpacity key={p.id} style={styles.peopleItem} onPress={() => openChat(p)}>
+                    <Avatar name={p.name} size={56} uri={p.avatar_url} />
+                    <Text style={styles.peopleName} numberOfLines={1}>{p.name}</Text>
                   </TouchableOpacity>
                 ))}
               </ScrollView>
@@ -1547,29 +1587,13 @@ export default function App() {
               </View>
             ) : (
               conversations.map((c) => (
-                <TouchableOpacity
-                  key={c.id}
-                  style={styles.convoRow}
-                  onPress={() => openChat(c.user)}
-                >
-                  <Avatar name={c.user.name} size={52} />
+                <TouchableOpacity key={c.id} style={styles.convoRow} onPress={() => openChat(c.user)}>
+                  <Avatar name={c.user.name} size={52} uri={c.user.avatar_url} />
                   <View style={styles.convoInfo}>
-                    <Text
-                      style={[
-                        styles.convoName,
-                        c.unread > 0 && styles.convoUnread,
-                      ]}
-                      numberOfLines={1}
-                    >
+                    <Text style={[styles.convoName, c.unread > 0 && styles.convoUnread]} numberOfLines={1}>
                       {c.user.name}
                     </Text>
-                    <Text
-                      style={[
-                        styles.convoLast,
-                        c.unread > 0 && styles.convoUnread,
-                      ]}
-                      numberOfLines={1}
-                    >
+                    <Text style={[styles.convoLast, c.unread > 0 && styles.convoUnread]} numberOfLines={1}>
                       {c.last.sender_id === me ? "You: " : ""}
                       {c.last.content} · {formatDate(c.last.created_at)}
                     </Text>
@@ -1585,7 +1609,6 @@ export default function App() {
   }
 
   // ---------- MAIN APP ----------
-  const myPosts = posts.filter((p) => p.user_id === me);
   const videoPosts = posts.filter((p) => !!p.video_url);
 
   return (
@@ -1599,26 +1622,18 @@ export default function App() {
         </Text>
 
         <View style={styles.headerActions}>
-          <TouchableOpacity
-            style={styles.headerIcon}
-            onPress={() => showMessage("Search feature শীঘ্রই আসছে!")}
-          >
+          <TouchableOpacity style={styles.headerIcon} onPress={() => showMessage("Search feature শীঘ্রই আসছে!")}>
             <Ionicons name="search" size={20} color="#050505" />
           </TouchableOpacity>
 
           <TouchableOpacity
             style={styles.headerIcon}
-            onPress={() => {
-              setChatUser(null);
-              setShowMessenger(true);
-            }}
+            onPress={() => { setChatUser(null); setShowMessenger(true); }}
           >
             <Ionicons name="chatbubble-ellipses" size={20} color="#050505" />
             {unreadTotal > 0 ? (
               <View style={styles.badge}>
-                <Text style={styles.badgeText}>
-                  {unreadTotal > 9 ? "9+" : unreadTotal}
-                </Text>
+                <Text style={styles.badgeText}>{unreadTotal > 9 ? "9+" : unreadTotal}</Text>
               </View>
             ) : null}
           </TouchableOpacity>
@@ -1629,27 +1644,22 @@ export default function App() {
       <View style={styles.tabBar}>
         {TABS.map((tab) => {
           const active = activeTab === tab.key;
-
           return (
             <TouchableOpacity
               key={tab.key}
               style={[styles.tabItem, active && styles.tabItemActive]}
-              onPress={() => setActiveTab(tab.key)}
+              onPress={() => {
+                setActiveTab(tab.key);
+                if (tab.key === "menu") setViewUserId(null);
+              }}
             >
-              <Ionicons
-                name={active ? tab.icon : tab.off}
-                size={26}
-                color={active ? BLUE : "#65676B"}
-              />
+              <Ionicons name={active ? tab.icon : tab.off} size={26} color={active ? BLUE : "#65676B"} />
             </TouchableOpacity>
           );
         })}
       </View>
 
-      <ScrollView
-        style={styles.feedScroll}
-        contentContainerStyle={styles.feedContent}
-      >
+      <ScrollView style={styles.feedScroll} contentContainerStyle={styles.feedContent}>
         {noticeBar}
 
         {/* HOME */}
@@ -1657,7 +1667,9 @@ export default function App() {
           <>
             <View style={styles.composer}>
               <View style={styles.composerTop}>
-                <Avatar name={userName} />
+                <TouchableOpacity onPress={() => openProfile(me)}>
+                  <Avatar name={userName} uri={avatarOf(me)} />
+                </TouchableOpacity>
                 <TextInput
                   style={styles.postInput}
                   placeholder={`What's on your mind, ${userName}?`}
@@ -1670,14 +1682,8 @@ export default function App() {
 
               {selectedImage ? (
                 <View style={styles.previewBox}>
-                  <Image
-                    source={{ uri: selectedImage.uri }}
-                    style={styles.previewImage}
-                  />
-                  <TouchableOpacity
-                    style={styles.removeImage}
-                    onPress={() => setSelectedImage(null)}
-                  >
+                  <Image source={{ uri: selectedImage.uri }} style={styles.previewImage} />
+                  <TouchableOpacity style={styles.removeImage} onPress={() => setSelectedImage(null)}>
                     <Ionicons name="close" size={18} color="#fff" />
                   </TouchableOpacity>
                 </View>
@@ -1685,14 +1691,8 @@ export default function App() {
 
               {selectedVideo ? (
                 <View style={styles.previewBox}>
-                  <PostVideo
-                    uri={selectedVideo.uri}
-                    style={styles.previewVideo}
-                  />
-                  <TouchableOpacity
-                    style={styles.removeImage}
-                    onPress={() => setSelectedVideo(null)}
-                  >
+                  <PostVideo uri={selectedVideo.uri} style={styles.previewVideo} />
+                  <TouchableOpacity style={styles.removeImage} onPress={() => setSelectedVideo(null)}>
                     <Ionicons name="close" size={18} color="#fff" />
                   </TouchableOpacity>
                 </View>
@@ -1701,27 +1701,17 @@ export default function App() {
               <View style={styles.composerDivider} />
 
               <View style={styles.composerActions}>
-                <TouchableOpacity
-                  style={styles.composerAction}
-                  onPress={pickImage}
-                >
+                <TouchableOpacity style={styles.composerAction} onPress={pickImage}>
                   <Ionicons name="images" size={22} color="#45BD62" />
                   <Text style={styles.composerActionText}>Photo</Text>
                 </TouchableOpacity>
 
-                <TouchableOpacity
-                  style={styles.composerAction}
-                  onPress={pickVideo}
-                >
+                <TouchableOpacity style={styles.composerAction} onPress={pickVideo}>
                   <Ionicons name="videocam" size={22} color="#F3425F" />
                   <Text style={styles.composerActionText}>Video</Text>
                 </TouchableOpacity>
 
-                <TouchableOpacity
-                  style={styles.postButton}
-                  onPress={createPost}
-                  disabled={loading}
-                >
+                <TouchableOpacity style={styles.postButton} onPress={createPost} disabled={loading}>
                   {loading ? (
                     <ActivityIndicator color="#fff" size="small" />
                   ) : (
@@ -1734,30 +1724,50 @@ export default function App() {
             {/* STORIES */}
             <View style={styles.storySection}>
               <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                <TouchableOpacity
-                  style={styles.storyItem}
-                  onPress={() => showMessage("Story feature শীঘ্রই আসছে!")}
-                >
-                  <View style={styles.storyAdd}>
-                    <Ionicons name="add" size={30} color={BLUE} />
+                <TouchableOpacity style={styles.sCard} onPress={() => setCreating(true)}>
+                  <View style={styles.sCreateTop}>
+                    {avatarOf(me) ? (
+                      <Image source={{ uri: avatarOf(me) }} style={styles.sFill} resizeMode="cover" />
+                    ) : (
+                      <View style={[styles.sFill, { backgroundColor: "#B8C2D8" }]} />
+                    )}
                   </View>
-                  <Text style={styles.storyName}>Create story</Text>
+                  <View style={styles.sCreateBottom}>
+                    <Text style={styles.sCreateText}>Create story</Text>
+                  </View>
+                  <View style={styles.sPlus}>
+                    <Ionicons name="add" size={26} color="#fff" />
+                  </View>
                 </TouchableOpacity>
 
-                {otherPeople.slice(0, 8).map((p) => (
-                  <TouchableOpacity
-                    key={p.id}
-                    style={styles.storyItem}
-                    onPress={() => showMessage("Story feature শীঘ্রই আসছে!")}
-                  >
-                    <View style={styles.storyRing}>
-                      <Avatar name={p.name} size={52} />
-                    </View>
-                    <Text style={styles.storyName} numberOfLines={1}>
-                      {p.name}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
+                {storyGroups.map((g) => {
+                  const u = g.uid === me
+                    ? { name: userName, avatar_url: avatarOf(me) }
+                    : profileMap[g.uid] || { name: g.last.user_name };
+                  const seen = g.list.every((st) => viewed[st.id]);
+                  const st = g.last;
+                  return (
+                    <TouchableOpacity key={g.uid} style={styles.sCard} onPress={() => openStory(g.uid)}>
+                      {st.image_url ? (
+                        <Image source={{ uri: st.image_url }} style={styles.sFill} resizeMode="cover" />
+                      ) : st.video_url ? (
+                        <View style={[styles.sFill, { backgroundColor: "#111", alignItems: "center", justifyContent: "center" }]}>
+                          <Ionicons name="play-circle" size={38} color="#fff" />
+                        </View>
+                      ) : (
+                        <View style={[styles.sFill, { backgroundColor: st.bg_color || BLUE, padding: 8, justifyContent: "center" }]}>
+                          <Text style={styles.sCardText} numberOfLines={5}>{st.text_content}</Text>
+                        </View>
+                      )}
+                      <View style={[styles.sRing, { borderColor: seen ? "#B0B3B8" : BLUE }]}>
+                        <Avatar name={u.name} size={32} uri={u.avatar_url} />
+                      </View>
+                      <Text style={styles.sName} numberOfLines={1}>
+                        {g.uid === me ? "Your story" : u.name}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
               </ScrollView>
             </View>
 
@@ -1770,9 +1780,7 @@ export default function App() {
               <View style={styles.emptyFeed}>
                 <Text style={styles.emptyEmoji}>🌎</Text>
                 <Text style={styles.emptyTitle}>Welcome to ShakilHub!</Text>
-                <Text style={styles.emptyText}>
-                  এখনো কোনো Post নেই। প্রথম Post টি তুমি করো!
-                </Text>
+                <Text style={styles.emptyText}>এখনো কোনো Post নেই। প্রথম Post টি তুমি করো!</Text>
               </View>
             ) : (
               posts.map(renderPost)
@@ -1786,29 +1794,28 @@ export default function App() {
             <Text style={styles.sectionTitle}>People you may know</Text>
 
             {otherPeople.length === 0 ? (
-              <Text style={styles.emptyText}>
-                এখনো কেউ নেই। বন্ধুদের ShakilHub এ Sign Up করতে বলো।
-              </Text>
+              <Text style={styles.emptyText}>এখনো কেউ নেই। বন্ধুদের ShakilHub এ Sign Up করতে বলো।</Text>
             ) : (
               otherPeople.map((p) => (
                 <View key={p.id} style={styles.personRow}>
-                  <Avatar name={p.name} size={60} />
+                  <TouchableOpacity onPress={() => openProfile(p.id)}>
+                    <Avatar name={p.name} size={60} uri={p.avatar_url} />
+                  </TouchableOpacity>
                   <View style={styles.personInfo}>
-                    <Text style={styles.personName}>{p.name}</Text>
+                    <TouchableOpacity onPress={() => openProfile(p.id)}>
+                      <Text style={styles.personName}>{p.name}</Text>
+                    </TouchableOpacity>
                     <View style={styles.personButtons}>
-                      <TouchableOpacity
-                        style={styles.primaryBtn}
-                        onPress={() => openChat(p)}
-                      >
+                      <TouchableOpacity style={styles.primaryBtn} onPress={() => openChat(p)}>
                         <Text style={styles.primaryBtnText}>Message</Text>
                       </TouchableOpacity>
                       <TouchableOpacity
-                        style={styles.secondaryBtn}
-                        onPress={() =>
-                          showMessage("Friend request feature শীঘ্রই আসছে!")
-                        }
+                        style={iFollow(p.id) ? styles.secondaryBtn : styles.primaryBtn}
+                        onPress={() => toggleFollow(p.id)}
                       >
-                        <Text style={styles.secondaryBtnText}>Add friend</Text>
+                        <Text style={iFollow(p.id) ? styles.secondaryBtnText : styles.primaryBtnText}>
+                          {iFollow(p.id) ? "Following" : "Follow"}
+                        </Text>
                       </TouchableOpacity>
                     </View>
                   </View>
@@ -1828,9 +1835,7 @@ export default function App() {
               <View style={styles.emptyFeed}>
                 <Ionicons name="videocam-outline" size={48} color={BLUE} />
                 <Text style={styles.emptyTitle}>No videos yet</Text>
-                <Text style={styles.emptyText}>
-                  Home থেকে প্রথম ভিডিও টি তুমি পোস্ট করো!
-                </Text>
+                <Text style={styles.emptyText}>Home থেকে প্রথম ভিডিও টি তুমি পোস্ট করো!</Text>
               </View>
             ) : (
               videoPosts.map(renderPost)
@@ -1845,39 +1850,22 @@ export default function App() {
 
             {notifications.length === 0 ? (
               <Text style={styles.emptyText}>
-                এখনো কোনো Notification নেই। কেউ তোমার পোস্টে Like বা Comment
-                করলে এখানে দেখা যাবে।
+                এখনো কোনো Notification নেই। কেউ তোমার পোস্টে Like বা Comment করলে এখানে দেখা যাবে।
               </Text>
             ) : (
               notifications.map((n) => (
                 <View key={n.id} style={styles.notifRow}>
-                  <View
-                    style={[
-                      styles.notifIcon,
-                      { backgroundColor: n.type === "like" ? BLUE : "#45BD62" },
-                    ]}
-                  >
-                    <Ionicons
-                      name={n.type === "like" ? "thumbs-up" : "chatbubble"}
-                      size={16}
-                      color="#fff"
-                    />
+                  <View style={[styles.notifIcon, { backgroundColor: n.type === "like" ? BLUE : "#45BD62" }]}>
+                    <Ionicons name={n.type === "like" ? "thumbs-up" : "chatbubble"} size={16} color="#fff" />
                   </View>
                   <View style={styles.notifInfo}>
                     <Text style={styles.notifText}>
                       <Text style={styles.notifName}>{n.name}</Text>
                       {n.type === "like"
-                        ? " reacted " +
-                          (REACTIONS.find((r) => r.key === n.text)?.emoji ||
-                            "👍") +
-                          " to your post."
+                        ? " reacted " + (REACTIONS.find((r) => r.key === n.text)?.emoji || "👍") + " to your post."
                         : " commented: " + n.text}
                     </Text>
-                    {n.created_at ? (
-                      <Text style={styles.notifTime}>
-                        {formatDate(n.created_at)}
-                      </Text>
-                    ) : null}
+                    {n.created_at ? <Text style={styles.notifTime}>{formatDate(n.created_at)}</Text> : null}
                   </View>
                 </View>
               ))
@@ -1888,796 +1876,466 @@ export default function App() {
         {/* MENU / PROFILE */}
         {activeTab === "menu" ? (
           <>
-            <View style={styles.profileCard}>
-              <Avatar name={userName} size={72} />
-              <Text style={styles.profileName}>{userName}</Text>
-              <Text style={styles.profileEmail}>{session.user.email}</Text>
-              <Text style={styles.profileStat}>
-                {myPosts.length} {myPosts.length === 1 ? "post" : "posts"}
-              </Text>
+            {renderProfile()}
 
-            </View>
-
-            <View style={styles.settingsCard}>
-              <Text style={styles.settingsHeading}>Change name</Text>
-              <TextInput
-                style={styles.settingsInput}
-                placeholder="New name"
-                placeholderTextColor="#65676B"
-                value={newName}
-                onChangeText={setNewName}
-                autoCapitalize="words"
-              />
-              <TouchableOpacity
-                style={styles.primaryBtnWide}
-                onPress={saveName}
-                disabled={settingsLoading}
-              >
-                {settingsLoading ? (
-                  <ActivityIndicator color="#fff" size="small" />
-                ) : (
-                  <Text style={styles.primaryBtnText}>Save name</Text>
-                )}
-              </TouchableOpacity>
-              <Text style={styles.settingsHint}>
-                নাম বদলালে আগের পোস্টে পুরনো নামই দেখাবে, নতুন পোস্টে নতুন নাম
-                আসবে।
-              </Text>
-            </View>
-
-            <View style={styles.settingsCard}>
-              <Text style={styles.settingsHeading}>Change password</Text>
-              <TextInput
-                style={styles.settingsInput}
-                placeholder="New password"
-                placeholderTextColor="#65676B"
-                value={newPassword}
-                onChangeText={setNewPassword}
-                secureTextEntry
-              />
-              <TextInput
-                style={styles.settingsInput}
-                placeholder="Confirm new password"
-                placeholderTextColor="#65676B"
-                value={confirmPassword}
-                onChangeText={setConfirmPassword}
-                secureTextEntry
-              />
-              <TouchableOpacity
-                style={styles.primaryBtnWide}
-                onPress={changePassword}
-                disabled={settingsLoading}
-              >
-                {settingsLoading ? (
-                  <ActivityIndicator color="#fff" size="small" />
-                ) : (
-                  <Text style={styles.primaryBtnText}>Change password</Text>
-                )}
-              </TouchableOpacity>
-            </View>
-
-            <View style={styles.menuList}>
-              <TouchableOpacity
-                style={styles.menuItem}
-                onPress={() => showMessage("Help & support শীঘ্রই আসছে!")}
-              >
-                <View style={styles.menuItemIcon}>
-                  <Ionicons name="help-circle" size={22} color="#050505" />
+            {!viewUserId ? (
+              <>
+                <View style={styles.settingsCard}>
+                  <Text style={styles.settingsHeading}>Change name</Text>
+                  <TextInput
+                    style={styles.settingsInput}
+                    placeholder="New name"
+                    placeholderTextColor="#65676B"
+                    value={newName}
+                    onChangeText={setNewName}
+                    autoCapitalize="words"
+                  />
+                  <TouchableOpacity style={styles.primaryBtnWide} onPress={saveName} disabled={settingsLoading}>
+                    {settingsLoading ? (
+                      <ActivityIndicator color="#fff" size="small" />
+                    ) : (
+                      <Text style={styles.primaryBtnText}>Save name</Text>
+                    )}
+                  </TouchableOpacity>
                 </View>
-                <Text style={styles.menuItemText}>Help & support</Text>
-                <Ionicons name="chevron-forward" size={20} color="#65676B" />
-              </TouchableOpacity>
 
-              <TouchableOpacity
-                style={styles.menuItem}
-                onPress={handleLogout}
-                disabled={loading}
-              >
-                <View style={styles.menuItemIcon}>
-                  <Ionicons name="log-out" size={20} color="#050505" />
+                <View style={styles.settingsCard}>
+                  <Text style={styles.settingsHeading}>Change password</Text>
+                  <TextInput
+                    style={styles.settingsInput}
+                    placeholder="New password"
+                    placeholderTextColor="#65676B"
+                    value={newPassword}
+                    onChangeText={setNewPassword}
+                    secureTextEntry
+                  />
+                  <TextInput
+                    style={styles.settingsInput}
+                    placeholder="Confirm new password"
+                    placeholderTextColor="#65676B"
+                    value={confirmPassword}
+                    onChangeText={setConfirmPassword}
+                    secureTextEntry
+                  />
+                  <TouchableOpacity style={styles.primaryBtnWide} onPress={changePassword} disabled={settingsLoading}>
+                    {settingsLoading ? (
+                      <ActivityIndicator color="#fff" size="small" />
+                    ) : (
+                      <Text style={styles.primaryBtnText}>Change password</Text>
+                    )}
+                  </TouchableOpacity>
                 </View>
-                <Text style={styles.menuItemText}>Log out</Text>
-              </TouchableOpacity>
-            </View>
+
+                <View style={styles.menuList}>
+                  <TouchableOpacity style={styles.menuItem} onPress={() => showMessage("Help & support শীঘ্রই আসছে!")}>
+                    <View style={styles.menuItemIcon}>
+                      <Ionicons name="help-circle" size={22} color="#050505" />
+                    </View>
+                    <Text style={styles.menuItemText}>Help & support</Text>
+                    <Ionicons name="chevron-forward" size={20} color="#65676B" />
+                  </TouchableOpacity>
+
+                  <TouchableOpacity style={styles.menuItem} onPress={handleLogout} disabled={loading}>
+                    <View style={styles.menuItemIcon}>
+                      <Ionicons name="log-out" size={20} color="#050505" />
+                    </View>
+                    <Text style={styles.menuItemText}>Log out</Text>
+                  </TouchableOpacity>
+                </View>
+              </>
+            ) : null}
           </>
         ) : null}
 
         <View style={{ height: 30 }} />
       </ScrollView>
+
+      {/* CREATE STORY */}
+      {creating ? (
+        <View style={styles.overlay}>
+          <View style={styles.overlayInner}>
+            <View style={styles.ovHeader}>
+              <TouchableOpacity onPress={() => { setCreating(false); resetStoryDraft(); }}>
+                <Ionicons name="close" size={28} color="#fff" />
+              </TouchableOpacity>
+              <Text style={styles.ovTitle}>Create story</Text>
+              <View style={{ width: 28 }} />
+            </View>
+
+            {noticeBar}
+
+            {!sDraft.mode ? (
+              <View style={styles.ovChoose}>
+                <TouchableOpacity style={[styles.ovBtn, { backgroundColor: BLUE }]} onPress={pickStoryMedia}>
+                  <Ionicons name="images" size={32} color="#fff" />
+                  <Text style={styles.ovBtnText}>Photo / Video story</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.ovBtn, { backgroundColor: "#8E44AD" }]}
+                  onPress={() => setSDraft((d) => ({ ...d, mode: "text" }))}
+                >
+                  <Text style={styles.ovAa}>Aa</Text>
+                  <Text style={styles.ovBtnText}>Text story</Text>
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <View style={styles.ovPreviewWrap}>
+                <View style={[styles.ovPreview, sDraft.mode === "text" && { backgroundColor: sDraft.bg }]}>
+                  {sDraft.mode === "photo" ? (
+                    <Image source={{ uri: sDraft.asset.uri }} style={styles.sFill} resizeMode="contain" />
+                  ) : null}
+                  {sDraft.mode === "video" ? <StoryVideo uri={sDraft.asset.uri} /> : null}
+                  {sDraft.mode === "text" ? (
+                    <TextInput
+                      style={styles.ovTextInput}
+                      placeholder="কিছু লিখো..."
+                      placeholderTextColor="rgba(255,255,255,0.7)"
+                      value={sDraft.text}
+                      onChangeText={(v) => setSDraft((d) => ({ ...d, text: v }))}
+                      multiline
+                      maxLength={200}
+                    />
+                  ) : null}
+                </View>
+
+                {sDraft.mode === "text" ? (
+                  <View style={styles.ovColors}>
+                    {STORY_BGS.map((c) => (
+                      <TouchableOpacity
+                        key={c}
+                        onPress={() => setSDraft((d) => ({ ...d, bg: c }))}
+                        style={[styles.ovDot, { backgroundColor: c }, sDraft.bg === c && styles.ovDotOn]}
+                      />
+                    ))}
+                  </View>
+                ) : null}
+
+                <View style={styles.ovActions}>
+                  <TouchableOpacity style={styles.ovGhost} onPress={resetStoryDraft}>
+                    <Text style={styles.ovGhostText}>Back</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.ovShare} onPress={shareStory} disabled={loading}>
+                    {loading ? <ActivityIndicator color="#fff" /> : <Text style={styles.ovShareText}>Share to story</Text>}
+                  </TouchableOpacity>
+                </View>
+              </View>
+            )}
+          </View>
+        </View>
+      ) : null}
+
+      {/* STORY VIEWER */}
+      {viewer && curStory ? (
+        <View style={styles.overlay}>
+          <View style={styles.overlayInner}>
+            <View style={styles.sMedia}>
+              {curStory.image_url ? (
+                <Image source={{ uri: curStory.image_url }} style={styles.sFill} resizeMode="contain" />
+              ) : null}
+              {curStory.video_url ? <StoryVideo key={curStory.id} uri={curStory.video_url} /> : null}
+              {!curStory.image_url && !curStory.video_url ? (
+                <View style={[styles.sFill, { backgroundColor: curStory.bg_color || BLUE, alignItems: "center", justifyContent: "center", padding: 24 }]}>
+                  <Text style={styles.sBigText}>{curStory.text_content}</Text>
+                </View>
+              ) : null}
+            </View>
+
+            <View style={styles.sTapRow}>
+              <Pressable style={{ flex: 1 }} onPress={prevStory} />
+              <Pressable style={{ flex: 2 }} onPress={nextStory} />
+            </View>
+
+            <View style={styles.sTop} pointerEvents="box-none">
+              <View style={styles.sBars}>
+                {curGroup.list.map((st, i) => (
+                  <View key={st.id} style={styles.sBarBg}>
+                    <View
+                      style={[
+                        styles.sBarFill,
+                        { width: i < viewer.si ? "100%" : i === viewer.si ? storyProgress * 100 + "%" : "0%" },
+                      ]}
+                    />
+                  </View>
+                ))}
+              </View>
+
+              <View style={styles.sHead}>
+                <TouchableOpacity
+                  style={styles.sUser}
+                  onPress={() => { const uid = curStory.user_id; closeStory(); openProfile(uid); }}
+                >
+                  <Avatar name={profileMap[curStory.user_id]?.name || curStory.user_name} size={38} uri={avatarOf(curStory.user_id)} />
+                  <View style={{ marginLeft: 10 }}>
+                    <Text style={styles.sUserName}>
+                      {curStory.user_id === me ? "Your story" : profileMap[curStory.user_id]?.name || curStory.user_name}
+                    </Text>
+                    <Text style={styles.sTime}>{formatDate(curStory.created_at)}</Text>
+                  </View>
+                </TouchableOpacity>
+
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 16 }}>
+                  {curStory.user_id === me ? (
+                    <TouchableOpacity onPress={() => deleteStory(curStory.id)}>
+                      <Ionicons name="trash-outline" size={24} color="#fff" />
+                    </TouchableOpacity>
+                  ) : null}
+                  <TouchableOpacity onPress={closeStory}>
+                    <Ionicons name="close" size={30} color="#fff" />
+                  </TouchableOpacity>
+                </View>
+              </View>
+            </View>
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   app: { flex: 1, backgroundColor: "#F0F2F5" },
-  center: {
-    justifyContent: "center",
-    alignItems: "center",
-    padding: 25,
-  },
+  center: { justifyContent: "center", alignItems: "center", padding: 25 },
   loadingText: { color: "#65676B", marginTop: 10 },
 
   // HEADER
-  header: {
-    height: 58,
-    backgroundColor: "#FFFFFF",
-    paddingHorizontal: 14,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-  },
+  header: { height: 58, backgroundColor: "#FFFFFF", paddingHorizontal: 14, flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   headerLogo: { fontSize: 27, fontWeight: "bold", color: BLUE },
   logoHub: { color: "#00C6FF" },
   headerActions: { flexDirection: "row", gap: 10 },
-  headerIcon: {
-    backgroundColor: "#E4E6EB",
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  badge: {
-    position: "absolute",
-    top: -3,
-    right: -3,
-    minWidth: 18,
-    height: 18,
-    borderRadius: 9,
-    backgroundColor: "#E41E3F",
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 4,
-  },
+  headerIcon: { backgroundColor: "#E4E6EB", width: 40, height: 40, borderRadius: 20, justifyContent: "center", alignItems: "center" },
+  badge: { position: "absolute", top: -3, right: -3, minWidth: 18, height: 18, borderRadius: 9, backgroundColor: "#E41E3F", alignItems: "center", justifyContent: "center", paddingHorizontal: 4 },
   badgeText: { color: "#fff", fontSize: 10, fontWeight: "bold" },
 
   // TAB BAR
-  tabBar: {
-    flexDirection: "row",
-    backgroundColor: "#FFFFFF",
-    borderBottomWidth: 1,
-    borderBottomColor: "#E4E6EB",
-  },
-  tabItem: {
-    flex: 1,
-    height: 48,
-    alignItems: "center",
-    justifyContent: "center",
-    borderBottomWidth: 3,
-    borderBottomColor: "transparent",
-  },
+  tabBar: { flexDirection: "row", backgroundColor: "#FFFFFF", borderBottomWidth: 1, borderBottomColor: "#E4E6EB" },
+  tabItem: { flex: 1, height: 48, alignItems: "center", justifyContent: "center", borderBottomWidth: 3, borderBottomColor: "transparent" },
   tabItemActive: { borderBottomColor: BLUE },
 
   feedScroll: { flex: 1 },
-  feedContent: {
-    width: "100%",
-    maxWidth: 620,
-    alignSelf: "center",
-  },
+  feedContent: { width: "100%", maxWidth: 620, alignSelf: "center" },
 
   // COMPOSER
-  composer: {
-    backgroundColor: "#FFFFFF",
-    paddingHorizontal: 14,
-    paddingTop: 12,
-    paddingBottom: 6,
-    marginTop: 8,
-    marginBottom: 8,
-  },
-  composerTop: {
-    flexDirection: "row",
-    alignItems: "center",
-    minHeight: 50,
-  },
-  postInput: {
-    flex: 1,
-    marginLeft: 10,
-    fontSize: 16,
-    color: "#050505",
-    minHeight: 42,
-    paddingVertical: 8,
-    ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}),
-  },
+  composer: { backgroundColor: "#FFFFFF", paddingHorizontal: 14, paddingTop: 12, paddingBottom: 6, marginTop: 8, marginBottom: 8 },
+  composerTop: { flexDirection: "row", alignItems: "center", minHeight: 50 },
+  postInput: { flex: 1, marginLeft: 10, fontSize: 16, color: "#050505", minHeight: 42, paddingVertical: 8, ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
   previewBox: { position: "relative", marginTop: 10 },
-  previewImage: {
-    width: "100%",
-    height: 260,
-    borderRadius: 9,
-    backgroundColor: "#F0F2F5",
-    resizeMode: "contain",
-  },
-  previewVideo: {
-    width: "100%",
-    height: 260,
-    borderRadius: 9,
-    backgroundColor: "#000",
-  },
-  removeImage: {
-    position: "absolute",
-    right: 10,
-    top: 10,
-    backgroundColor: "rgba(0,0,0,0.65)",
-    width: 30,
-    height: 30,
-    borderRadius: 15,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  composerDivider: {
-    height: 1,
-    backgroundColor: "#E4E6EB",
-    marginTop: 8,
-    marginBottom: 6,
-  },
-  composerActions: {
-    flexDirection: "row",
-    alignItems: "center",
-  },
-  composerAction: {
-    flex: 1,
-    flexDirection: "row",
-    paddingVertical: 8,
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-  },
+  previewImage: { width: "100%", height: 260, borderRadius: 9, backgroundColor: "#F0F2F5", resizeMode: "contain" },
+  previewVideo: { width: "100%", height: 260, borderRadius: 9, backgroundColor: "#000" },
+  removeImage: { position: "absolute", right: 10, top: 10, backgroundColor: "rgba(0,0,0,0.65)", width: 30, height: 30, borderRadius: 15, alignItems: "center", justifyContent: "center" },
+  composerDivider: { height: 1, backgroundColor: "#E4E6EB", marginTop: 8, marginBottom: 6 },
+  composerActions: { flexDirection: "row", alignItems: "center" },
+  composerAction: { flex: 1, flexDirection: "row", paddingVertical: 8, alignItems: "center", justifyContent: "center", gap: 6 },
   composerActionText: { color: "#65676B", fontSize: 14, fontWeight: "600" },
-  postButton: {
-    backgroundColor: BLUE,
-    paddingHorizontal: 22,
-    paddingVertical: 8,
-    borderRadius: 6,
-    minWidth: 70,
-    alignItems: "center",
-  },
+  postButton: { backgroundColor: BLUE, paddingHorizontal: 22, paddingVertical: 8, borderRadius: 6, minWidth: 70, alignItems: "center" },
   postButtonText: { color: "#FFFFFF", fontWeight: "bold", fontSize: 15 },
 
   // STORIES
-  storySection: {
-    backgroundColor: "#FFFFFF",
-    paddingVertical: 12,
-    paddingHorizontal: 8,
-    marginBottom: 8,
-  },
+  storySection: { backgroundColor: "#FFFFFF", paddingVertical: 12, paddingHorizontal: 8, marginBottom: 8 },
   storyItem: { alignItems: "center", width: 76, marginRight: 4 },
-  storyAdd: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    backgroundColor: "#E7F3FF",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  storyRing: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    borderWidth: 3,
-    borderColor: BLUE,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  storyName: {
-    fontSize: 11,
-    color: "#65676B",
-    marginTop: 5,
-    maxWidth: 70,
-  },
+  storyAdd: { width: 60, height: 60, borderRadius: 30, backgroundColor: "#E7F3FF", alignItems: "center", justifyContent: "center" },
+  storyRing: { width: 60, height: 60, borderRadius: 30, borderWidth: 3, borderColor: BLUE, alignItems: "center", justifyContent: "center" },
+  storyName: { fontSize: 11, color: "#65676B", marginTop: 5, maxWidth: 70 },
+
+  // STORIES (cards, create, viewer)
+  sCard: { width: 108, height: 184, borderRadius: 12, overflow: "hidden", marginRight: 8, backgroundColor: "#E4E6EB" },
+  sFill: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, width: "100%", height: "100%" },
+  sCreateTop: { position: "absolute", top: 0, left: 0, right: 0, height: 132, overflow: "hidden" },
+  sCreateBottom: { position: "absolute", bottom: 0, left: 0, right: 0, height: 52, backgroundColor: "#fff", alignItems: "center", justifyContent: "flex-end", paddingBottom: 6 },
+  sCreateText: { fontSize: 13, fontWeight: "bold", color: "#050505" },
+  sPlus: { position: "absolute", top: 114, left: 36, width: 36, height: 36, borderRadius: 18, backgroundColor: BLUE, borderWidth: 3, borderColor: "#fff", alignItems: "center", justifyContent: "center" },
+  sRing: { position: "absolute", top: 8, left: 8, borderWidth: 3, borderRadius: 22, padding: 1, backgroundColor: "#fff" },
+  sName: { position: "absolute", left: 8, right: 8, bottom: 8, color: "#fff", fontSize: 12, fontWeight: "bold", textShadowColor: "rgba(0,0,0,0.6)", textShadowRadius: 4 },
+  sCardText: { color: "#fff", fontSize: 13, fontWeight: "bold", textAlign: "center" },
+  overlay: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "#000", zIndex: 100, alignItems: "center" },
+  overlayInner: { flex: 1, width: "100%", maxWidth: 480 },
+  ovHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 14 },
+  ovTitle: { color: "#fff", fontSize: 18, fontWeight: "bold" },
+  ovChoose: { flex: 1, flexDirection: "row", gap: 14, padding: 16, alignItems: "center", justifyContent: "center" },
+  ovBtn: { flex: 1, height: 220, borderRadius: 16, alignItems: "center", justifyContent: "center", gap: 10 },
+  ovBtnText: { color: "#fff", fontWeight: "bold", fontSize: 15, textAlign: "center" },
+  ovAa: { color: "#fff", fontSize: 34, fontWeight: "bold" },
+  ovPreviewWrap: { flex: 1, padding: 12 },
+  ovPreview: { flex: 1, borderRadius: 16, overflow: "hidden", backgroundColor: "#111", alignItems: "center", justifyContent: "center" },
+  ovTextInput: { width: "100%", color: "#fff", fontSize: 26, fontWeight: "bold", textAlign: "center", padding: 20, ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
+  ovColors: { flexDirection: "row", justifyContent: "center", gap: 10, paddingVertical: 12 },
+  ovDot: { width: 28, height: 28, borderRadius: 14, borderWidth: 2, borderColor: "transparent" },
+  ovDotOn: { borderColor: "#fff" },
+  ovActions: { flexDirection: "row", gap: 10, paddingTop: 8 },
+  ovGhost: { paddingVertical: 13, paddingHorizontal: 22, borderRadius: 9, backgroundColor: "#3A3B3C" },
+  ovGhostText: { color: "#fff", fontWeight: "bold" },
+  ovShare: { flex: 1, paddingVertical: 13, borderRadius: 9, backgroundColor: BLUE, alignItems: "center" },
+  ovShareText: { color: "#fff", fontWeight: "bold", fontSize: 15 },
+  sMedia: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "#000" },
+  sTapRow: { position: "absolute", top: 90, left: 0, right: 0, bottom: 0, flexDirection: "row" },
+  sTop: { position: "absolute", top: 0, left: 0, right: 0, padding: 10, zIndex: 5 },
+  sBars: { flexDirection: "row", gap: 4 },
+  sBarBg: { flex: 1, height: 3, borderRadius: 2, backgroundColor: "rgba(255,255,255,0.35)", overflow: "hidden" },
+  sBarFill: { height: 3, backgroundColor: "#fff" },
+  sHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 12 },
+  sUser: { flexDirection: "row", alignItems: "center" },
+  sUserName: { color: "#fff", fontWeight: "bold", fontSize: 15 },
+  sTime: { color: "#D0D3D8", fontSize: 12 },
+  sBigText: { color: "#fff", fontSize: 30, fontWeight: "bold", textAlign: "center" },
 
   // POST CARD
-  postCard: {
-    backgroundColor: "#FFFFFF",
-    marginBottom: 8,
-    paddingTop: 12,
-    paddingBottom: 0,
-    overflow: "hidden",
-    borderRadius: Platform.OS === "web" ? 8 : 0,
-  },
-  fbActionBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 14,
-    paddingVertical: 4,
-    minHeight: 48,
-  },
+  postCard: { backgroundColor: "#FFFFFF", marginBottom: 8, paddingTop: 12, paddingBottom: 0, overflow: "hidden", borderRadius: Platform.OS === "web" ? 8 : 0 },
+  fbActionBar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 14, paddingVertical: 4, minHeight: 48 },
   fbActionLeft: { flexDirection: "row", alignItems: "center", gap: 6 },
-  fbAction: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingVertical: 10,
-    paddingRight: 14,
-  },
+  fbAction: { flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 10, paddingRight: 14 },
   fbCount: { color: "#65676B", fontSize: 14, fontWeight: "600" },
   myReactionEmoji: { fontSize: 20 },
   likeWrap: { position: "relative" },
-  reactionPicker: {
-    position: "absolute",
-    bottom: 46,
-    left: 0,
-    zIndex: 20,
-    elevation: 10,
-    flexDirection: "row",
-    backgroundColor: "#FFFFFF",
-    borderRadius: 30,
-    paddingHorizontal: 6,
-    paddingVertical: 4,
-    shadowColor: "#000",
-    shadowOpacity: 0.2,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 2 },
-  },
+  reactionPicker: { position: "absolute", bottom: 46, left: 0, zIndex: 20, elevation: 10, flexDirection: "row", backgroundColor: "#FFFFFF", borderRadius: 30, paddingHorizontal: 6, paddingVertical: 4, shadowColor: "#000", shadowOpacity: 0.2, shadowRadius: 8, shadowOffset: { width: 0, height: 2 } },
   reactionOption: { paddingHorizontal: 5, paddingVertical: 2 },
   reactionEmoji: { fontSize: 30 },
   reactionSummary: { flexDirection: "row", alignItems: "center", gap: 6 },
   reactionIcons: { flexDirection: "row", alignItems: "center" },
-  reactionIconCircle: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: "#FFFFFF",
-    borderWidth: 1.5,
-    borderColor: "#FFFFFF",
-    alignItems: "center",
-    justifyContent: "center",
-  },
+  reactionIconCircle: { width: 22, height: 22, borderRadius: 11, backgroundColor: "#FFFFFF", borderWidth: 1.5, borderColor: "#FFFFFF", alignItems: "center", justifyContent: "center" },
   reactionIconText: { fontSize: 15 },
-  postHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 14,
-  },
+  postHeader: { flexDirection: "row", alignItems: "center", paddingHorizontal: 14 },
   postUserInfo: { flex: 1, marginLeft: 10 },
   postUserName: { fontSize: 15, fontWeight: "bold", color: "#050505" },
   postMetaRow: { flexDirection: "row", alignItems: "center", marginTop: 2 },
   postTime: { fontSize: 12, color: "#65676B" },
   moreButton: { padding: 6 },
-  menuRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    marginHorizontal: 14,
-    marginTop: 8,
-    padding: 12,
-    backgroundColor: "#F0F2F5",
-    borderRadius: 8,
-  },
+  menuRow: { flexDirection: "row", alignItems: "center", gap: 10, marginHorizontal: 14, marginTop: 8, padding: 12, backgroundColor: "#F0F2F5", borderRadius: 8 },
   menuRowText: { color: "#E41E3F", fontWeight: "600", fontSize: 14 },
-  postContent: {
-    color: "#050505",
-    fontSize: 16,
-    lineHeight: 23,
-    marginTop: 12,
-    marginBottom: 12,
-    paddingHorizontal: 14,
-  },
-  postImage: {
-    width: "100%",
-    backgroundColor: "#E4E6EB",
-    marginTop: 4,
-  },
-  videoBox: {
-    width: "100%",
-    backgroundColor: "#000",
-    marginTop: 4,
-    overflow: "hidden",
-  },
+  postContent: { color: "#050505", fontSize: 16, lineHeight: 23, marginTop: 12, marginBottom: 12, paddingHorizontal: 14 },
+  postImage: { width: "100%", backgroundColor: "#E4E6EB", marginTop: 4 },
+  videoBox: { width: "100%", backgroundColor: "#000", marginTop: 4, overflow: "hidden" },
   postVideo: { width: "100%" },
-  postStats: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    minHeight: 40,
-  },
-  likeSummary: { flexDirection: "row", alignItems: "center", gap: 6 },
-  likeBadge: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    backgroundColor: BLUE,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  statText: { color: "#65676B", fontSize: 14 },
-  postDivider: {
-    height: 1,
-    backgroundColor: "#E4E6EB",
-    marginHorizontal: 14,
-  },
-  postActions: {
-    flexDirection: "row",
-    paddingHorizontal: 6,
-    paddingVertical: 4,
-  },
-  postAction: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    paddingVertical: 10,
-  },
-  actionText: { color: "#65676B", fontSize: 14, fontWeight: "600" },
-  likedText: { color: BLUE },
 
   // COMMENTS
-  commentsBox: {
-    paddingVertical: 10,
-    paddingHorizontal: 14,
-    borderTopWidth: 1,
-    borderTopColor: "#E4E6EB",
-  },
+  commentsBox: { paddingVertical: 10, paddingHorizontal: 14, borderTopWidth: 1, borderTopColor: "#E4E6EB" },
   commentRow: { flexDirection: "row", marginBottom: 10 },
   commentBubbleWrap: { flex: 1, marginLeft: 8 },
-  commentItem: {
-    backgroundColor: "#F0F2F5",
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    borderRadius: 16,
-    alignSelf: "flex-start",
-    maxWidth: "100%",
-  },
+  commentItem: { backgroundColor: "#F0F2F5", paddingVertical: 8, paddingHorizontal: 12, borderRadius: 16, alignSelf: "flex-start", maxWidth: "100%" },
   commentUser: { fontSize: 13, fontWeight: "bold", color: "#050505" },
   commentContent: { fontSize: 14, color: "#050505", marginTop: 2 },
   commentDate: { fontSize: 11, color: "#65676B", marginTop: 3, marginLeft: 12 },
   noComments: { color: "#65676B", fontSize: 13, paddingVertical: 8 },
-  commentInputRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    marginTop: 4,
-  },
-  commentInput: {
-    flex: 1,
-    backgroundColor: "#F0F2F5",
-    borderRadius: 20,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-    color: "#050505",
-    ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}),
-  },
+  commentInputRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 4 },
+  commentInput: { flex: 1, backgroundColor: "#F0F2F5", borderRadius: 20, paddingHorizontal: 14, paddingVertical: 9, color: "#050505", ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
   commentSend: { padding: 6 },
 
   // SECTIONS
-  section: {
-    backgroundColor: "#FFFFFF",
-    padding: 14,
-    marginTop: 8,
-    marginBottom: 8,
-  },
-  sectionTitle: {
-    fontSize: 20,
-    fontWeight: "bold",
-    color: "#050505",
-    marginBottom: 6,
-  },
+  section: { backgroundColor: "#FFFFFF", padding: 14, marginTop: 8, marginBottom: 8 },
+  sectionTitle: { fontSize: 20, fontWeight: "bold", color: "#050505", marginBottom: 6 },
 
   // FRIENDS
-  personRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingVertical: 10,
-  },
+  personRow: { flexDirection: "row", alignItems: "center", paddingVertical: 10 },
   personInfo: { flex: 1, marginLeft: 12 },
   personName: { fontSize: 16, fontWeight: "bold", color: "#050505" },
   personButtons: { flexDirection: "row", gap: 8, marginTop: 8 },
-  primaryBtn: {
-    flex: 1,
-    backgroundColor: BLUE,
-    paddingVertical: 9,
-    borderRadius: 7,
-    alignItems: "center",
-  },
+  primaryBtn: { flex: 1, backgroundColor: BLUE, paddingVertical: 9, borderRadius: 7, alignItems: "center" },
   primaryBtnText: { color: "#fff", fontWeight: "bold", fontSize: 14 },
-  secondaryBtn: {
-    flex: 1,
-    backgroundColor: "#E4E6EB",
-    paddingVertical: 9,
-    borderRadius: 7,
-    alignItems: "center",
-  },
+  secondaryBtn: { flex: 1, backgroundColor: "#E4E6EB", paddingVertical: 9, borderRadius: 7, alignItems: "center" },
   secondaryBtnText: { color: "#050505", fontWeight: "bold", fontSize: 14 },
 
   // NOTIFICATIONS
-  notifRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingVertical: 10,
-  },
-  notifIcon: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    alignItems: "center",
-    justifyContent: "center",
-  },
+  notifRow: { flexDirection: "row", alignItems: "center", paddingVertical: 10 },
+  notifIcon: { width: 38, height: 38, borderRadius: 19, alignItems: "center", justifyContent: "center" },
   notifInfo: { flex: 1, marginLeft: 12 },
   notifText: { fontSize: 14, color: "#050505", lineHeight: 20 },
   notifName: { fontWeight: "bold" },
   notifTime: { fontSize: 12, color: BLUE, marginTop: 2 },
 
-  // PROFILE / MENU
-  profileCard: {
-    backgroundColor: "#FFFFFF",
-    alignItems: "center",
-    padding: 20,
-    marginTop: 8,
-  },
-  profileName: {
-    fontSize: 22,
-    fontWeight: "bold",
-    color: "#050505",
-    marginTop: 10,
-  },
+  // PROFILE
+  profileBack: { flexDirection: "row", alignItems: "center", gap: 6, padding: 12, backgroundColor: "#fff", marginTop: 8 },
+  profileBackText: { color: BLUE, fontWeight: "bold", fontSize: 15 },
+  profileTop: { backgroundColor: "#fff", paddingBottom: 66, marginTop: 8 },
+  coverImage: { width: "100%", height: 210 },
+  coverCam: { position: "absolute", right: 12, top: 160, zIndex: 5, backgroundColor: "rgba(0,0,0,0.6)", width: 38, height: 38, borderRadius: 19, alignItems: "center", justifyContent: "center" },
+  avatarWrap: { position: "absolute", top: 150, left: 0, right: 0, alignItems: "center" },
+  avatarRing: { padding: 4, backgroundColor: "#fff", borderRadius: 70 },
+  avatarCam: { position: "absolute", bottom: 4, left: "50%", marginLeft: 26, backgroundColor: "#E4E6EB", width: 34, height: 34, borderRadius: 17, alignItems: "center", justifyContent: "center" },
+  profileSpinner: { position: "absolute", top: 90, alignSelf: "center" },
+  profileInfo: { backgroundColor: "#fff", alignItems: "center", paddingHorizontal: 20, paddingBottom: 18 },
+  profileName: { fontSize: 22, fontWeight: "bold", color: "#050505", marginTop: 4 },
   profileEmail: { fontSize: 13, color: "#65676B", marginTop: 3 },
-  profileStat: { fontSize: 13, color: "#65676B", marginTop: 6 },
-  logoutBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 8,
-    backgroundColor: "#E4E6EB",
-    paddingVertical: 11,
-    borderRadius: 8,
-    marginTop: 16,
-    alignSelf: "stretch",
-  },
-  logoutText: { fontWeight: "bold", fontSize: 15, color: "#050505" },
+  detailRow: { flexDirection: "row", alignItems: "center", paddingVertical: 8, gap: 12 },
+  detailText: { flex: 1, fontSize: 15, color: "#050505" },
+  detailLink: { color: BLUE },
+  detailSub: { fontSize: 17, fontWeight: "bold", color: "#050505", marginTop: 14, marginBottom: 2 },
+  detailLabel: { fontSize: 12, color: "#65676B", marginTop: 6, marginBottom: 4 },
+  followRow: { flexDirection: "row", alignItems: "center", marginTop: 6 },
+  followText: { fontSize: 14, color: "#050505", fontWeight: "600" },
+  followDot: { color: "#65676B", marginHorizontal: 8 },
+  followHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  followBtnOn: { backgroundColor: BLUE, paddingVertical: 8, paddingHorizontal: 16, borderRadius: 7 },
+  followBtnOff: { backgroundColor: "#E4E6EB", paddingVertical: 8, paddingHorizontal: 16, borderRadius: 7 },
+  profileStat: { fontSize: 13, color: "#65676B", marginTop: 8 },
+  bioInput: { alignSelf: "stretch", textAlign: "center", color: "#050505", fontSize: 15, marginTop: 10, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: "#E4E6EB", ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
+  bioText: { color: "#050505", fontSize: 15, marginTop: 10, textAlign: "center" },
 
-  menuList: {
-    backgroundColor: "#FFFFFF",
-    marginTop: 8,
-    paddingVertical: 4,
-  },
-  menuItem: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingVertical: 12,
-    paddingHorizontal: 14,
-  },
-  menuItemIcon: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: "#E4E6EB",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  menuItemText: {
-    flex: 1,
-    marginLeft: 12,
-    fontSize: 16,
-    fontWeight: "600",
-    color: "#050505",
-  },
+  menuList: { backgroundColor: "#FFFFFF", marginTop: 8, paddingVertical: 4 },
+  menuItem: { flexDirection: "row", alignItems: "center", paddingVertical: 12, paddingHorizontal: 14 },
+  menuItemIcon: { width: 38, height: 38, borderRadius: 19, backgroundColor: "#E4E6EB", alignItems: "center", justifyContent: "center" },
+  menuItemText: { flex: 1, marginLeft: 12, fontSize: 16, fontWeight: "600", color: "#050505" },
 
   // SETTINGS
-  settingsScroll: { flex: 1, backgroundColor: "#F0F2F5" },
-  settingsCard: {
-    backgroundColor: "#FFFFFF",
-    padding: 14,
-    marginTop: 8,
-  },
-  settingsHeading: {
-    fontSize: 17,
-    fontWeight: "bold",
-    color: "#050505",
-    marginBottom: 10,
-  },
-  settingsInfoRow: { flexDirection: "row", alignItems: "center" },
-  settingsInput: {
-    backgroundColor: "#F0F2F5",
-    borderRadius: 9,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    fontSize: 15,
-    color: "#050505",
-    marginBottom: 10,
-    ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}),
-  },
-  settingsHint: { fontSize: 12, color: "#65676B", marginTop: 8, lineHeight: 17 },
-  primaryBtnWide: {
-    backgroundColor: BLUE,
-    paddingVertical: 11,
-    borderRadius: 8,
-    alignItems: "center",
-  },
+  settingsCard: { backgroundColor: "#FFFFFF", padding: 14, marginTop: 8 },
+  settingsHeading: { fontSize: 17, fontWeight: "bold", color: "#050505", marginBottom: 10 },
+  settingsInput: { backgroundColor: "#F0F2F5", borderRadius: 9, paddingHorizontal: 14, paddingVertical: 12, fontSize: 15, color: "#050505", marginBottom: 10, ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
+  primaryBtnWide: { backgroundColor: BLUE, paddingVertical: 11, borderRadius: 8, alignItems: "center" },
 
   // MESSENGER
-  messengerWrap: {
-    flex: 1,
-    width: "100%",
-    maxWidth: 700,
-    alignSelf: "center",
-    backgroundColor: "#FFFFFF",
-  },
-  chatHeader: {
-    height: 60,
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: "#E4E6EB",
-    gap: 8,
-  },
+  messengerWrap: { flex: 1, width: "100%", maxWidth: 700, alignSelf: "center", backgroundColor: "#FFFFFF" },
+  chatHeader: { height: 60, flexDirection: "row", alignItems: "center", paddingHorizontal: 8, borderBottomWidth: 1, borderBottomColor: "#E4E6EB", gap: 8 },
   backButton: { padding: 8 },
   messengerTitle: { fontSize: 24, fontWeight: "bold", color: "#050505" },
   chatTitle: { flex: 1, fontSize: 17, fontWeight: "bold", color: "#050505" },
-  peopleStrip: {
-    paddingVertical: 12,
-    paddingHorizontal: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: "#F0F2F5",
-  },
+  peopleStrip: { paddingVertical: 12, paddingHorizontal: 8, borderBottomWidth: 1, borderBottomColor: "#F0F2F5" },
   peopleItem: { alignItems: "center", width: 74, marginRight: 4 },
-  peopleName: {
-    fontSize: 12,
-    color: "#050505",
-    marginTop: 5,
-    maxWidth: 68,
-  },
-  convoRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingVertical: 10,
-    paddingHorizontal: 14,
-  },
+  peopleName: { fontSize: 12, color: "#050505", marginTop: 5, maxWidth: 68 },
+  convoRow: { flexDirection: "row", alignItems: "center", paddingVertical: 10, paddingHorizontal: 14 },
   convoInfo: { flex: 1, marginLeft: 12 },
   convoName: { fontSize: 16, color: "#050505" },
   convoLast: { fontSize: 13, color: "#65676B", marginTop: 3 },
   convoUnread: { fontWeight: "bold", color: "#050505" },
-  unreadDot: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: BLUE,
-    marginLeft: 8,
-  },
+  unreadDot: { width: 12, height: 12, borderRadius: 6, backgroundColor: BLUE, marginLeft: 8 },
   chatScroll: { flex: 1, backgroundColor: "#FFFFFF" },
   chatContent: { padding: 12, flexGrow: 1 },
   chatEmpty: { alignItems: "center", paddingVertical: 40 },
-  chatEmptyName: {
-    fontSize: 20,
-    fontWeight: "bold",
-    color: "#050505",
-    marginTop: 10,
-  },
+  chatEmptyName: { fontSize: 20, fontWeight: "bold", color: "#050505", marginTop: 10 },
   bubbleRow: { flexDirection: "row", marginBottom: 6 },
   bubbleRowMine: { justifyContent: "flex-end" },
-  bubble: {
-    maxWidth: "78%",
-    paddingVertical: 8,
-    paddingHorizontal: 13,
-    borderRadius: 18,
-  },
+  bubble: { maxWidth: "78%", paddingVertical: 8, paddingHorizontal: 13, borderRadius: 18 },
   bubbleMine: { backgroundColor: BLUE, borderBottomRightRadius: 4 },
   bubbleTheirs: { backgroundColor: "#E4E6EB", borderBottomLeftRadius: 4 },
   bubbleText: { fontSize: 15, color: "#050505" },
   bubbleTextMine: { color: "#FFFFFF" },
   bubbleTime: { fontSize: 10, color: "#65676B", marginTop: 3 },
   bubbleTimeMine: { color: "#D6E6FF", textAlign: "right" },
-  chatInputBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    padding: 8,
-    gap: 8,
-    borderTopWidth: 1,
-    borderTopColor: "#E4E6EB",
-    backgroundColor: "#FFFFFF",
-  },
-  chatInput: {
-    flex: 1,
-    backgroundColor: "#F0F2F5",
-    borderRadius: 22,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    fontSize: 15,
-    color: "#050505",
-    ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}),
-  },
+  chatInputBar: { flexDirection: "row", alignItems: "center", padding: 8, gap: 8, borderTopWidth: 1, borderTopColor: "#E4E6EB", backgroundColor: "#FFFFFF" },
+  chatInput: { flex: 1, backgroundColor: "#F0F2F5", borderRadius: 22, paddingHorizontal: 16, paddingVertical: 10, fontSize: 15, color: "#050505", ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
   sendButton: { padding: 6 },
 
   // EMPTY
-  emptyFeed: {
-    backgroundColor: "#FFFFFF",
-    padding: 35,
-    alignItems: "center",
-  },
+  emptyFeed: { backgroundColor: "#FFFFFF", padding: 35, alignItems: "center" },
   emptyEmoji: { fontSize: 42 },
-  emptyTitle: {
-    fontSize: 19,
-    fontWeight: "bold",
-    color: BLUE,
-    marginTop: 12,
-  },
-  emptyText: {
-    fontSize: 13,
-    color: "#65676B",
-    textAlign: "center",
-    marginTop: 8,
-    lineHeight: 19,
-  },
+  emptyTitle: { fontSize: 19, fontWeight: "bold", color: BLUE, marginTop: 12 },
+  emptyText: { fontSize: 13, color: "#65676B", textAlign: "center", marginTop: 8, lineHeight: 19 },
 
   // NOTICE
-  feedNotice: {
-    backgroundColor: "#E6F4EA",
-    padding: 10,
-    margin: 8,
-    borderRadius: 8,
-  },
+  feedNotice: { backgroundColor: "#E6F4EA", padding: 10, margin: 8, borderRadius: 8 },
   feedNoticeText: { color: "#050505", fontSize: 13, textAlign: "center" },
-  notice: {
-    padding: 12,
-    borderRadius: 8,
-    marginBottom: 15,
-    textAlign: "center",
-    color: "#1C1E21",
-  },
+  notice: { padding: 12, borderRadius: 8, marginBottom: 15, textAlign: "center", color: "#1C1E21" },
   errorNotice: { backgroundColor: "#FCE8E6" },
   successNotice: { backgroundColor: "#E6F4EA" },
 
   // AUTH
   authContainer: { flex: 1, backgroundColor: "#F0F2F5" },
-  authScroll: {
-    flexGrow: 1,
-    justifyContent: "center",
-    alignItems: "center",
-    padding: 20,
-  },
+  authScroll: { flexGrow: 1, justifyContent: "center", alignItems: "center", padding: 20 },
   authLogo: { fontSize: 42, fontWeight: "bold", color: BLUE },
-  tagline: {
-    fontSize: 15,
-    color: "#65676B",
-    marginTop: 7,
-    marginBottom: 28,
-  },
-  authCard: {
-    width: "100%",
-    maxWidth: 430,
-    backgroundColor: "#FFFFFF",
-    padding: 23,
-    borderRadius: 15,
-    elevation: 4,
-  },
-  authTitle: {
-    fontSize: 25,
-    fontWeight: "bold",
-    color: "#1C1E21",
-    textAlign: "center",
-  },
-  authSubtitle: {
-    fontSize: 13,
-    color: "#65676B",
-    textAlign: "center",
-    marginTop: 8,
-    marginBottom: 22,
-  },
-  input: {
-    backgroundColor: "#F0F2F5",
-    padding: 14,
-    borderRadius: 9,
-    marginBottom: 13,
-    fontSize: 15,
-    color: "#1C1E21",
-  },
-  loginButton: {
-    backgroundColor: BLUE,
-    padding: 14,
-    borderRadius: 9,
-    alignItems: "center",
-    marginTop: 5,
-  },
+  tagline: { fontSize: 15, color: "#65676B", marginTop: 7, marginBottom: 28 },
+  authCard: { width: "100%", maxWidth: 430, backgroundColor: "#FFFFFF", padding: 23, borderRadius: 15, elevation: 4 },
+  authTitle: { fontSize: 25, fontWeight: "bold", color: "#1C1E21", textAlign: "center" },
+  authSubtitle: { fontSize: 13, color: "#65676B", textAlign: "center", marginTop: 8, marginBottom: 22 },
+  input: { backgroundColor: "#F0F2F5", padding: 14, borderRadius: 9, marginBottom: 13, fontSize: 15, color: "#1C1E21" },
+  loginButton: { backgroundColor: BLUE, padding: 14, borderRadius: 9, alignItems: "center", marginTop: 5 },
   buttonText: { color: "#FFFFFF", fontSize: 16, fontWeight: "bold" },
-  switchButton: {
-    backgroundColor: "#42B72A",
-    padding: 13,
-    borderRadius: 9,
-    alignItems: "center",
-    marginTop: 17,
-  },
+  switchButton: { backgroundColor: "#42B72A", padding: 13, borderRadius: 9, alignItems: "center", marginTop: 17 },
   switchText: { color: "#FFFFFF", fontWeight: "bold", fontSize: 14 },
   footer: { color: "#8A8D91", fontSize: 12, marginTop: 24 },
 });
