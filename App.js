@@ -5,6 +5,10 @@ import {
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
 import { useVideoPlayer, VideoView } from "expo-video";
+import {
+  useAudioRecorder, useAudioPlayer, useAudioPlayerStatus,
+  RecordingPresets, AudioModule, setAudioModeAsync,
+} from "expo-audio";
 import { Ionicons } from "@expo/vector-icons";
 import { supabase } from "./supabase";
 
@@ -33,6 +37,19 @@ const TABS = [
 ];
 
 const AVATAR_COLORS = ["#1877F2", "#42B72A", "#F5A623", "#E41E3F", "#8E44AD", "#00A5A5"];
+
+// LOGIN WITH EMAIL OR MOBILE NUMBER
+// a mobile number is turned into a hidden email like 8801XXXXXXXXX@phone.shakilhub.app
+const toLoginEmail = (input) => {
+  const v = (input || "").trim().toLowerCase();
+  if (!v) return null;
+  if (v.includes("@")) return { email: v, phone: null };
+  let d = v.replace(/[^\d]/g, "");
+  if (d.length < 10 || d.length > 15) return null;
+  if (d.length === 11 && d.startsWith("01")) d = "88" + d;
+  else if (d.length === 10 && d.startsWith("1")) d = "880" + d;
+  return { email: d + "@phone.shakilhub.app", phone: "+" + d };
+};
 
 // PERSONAL DETAILS
 const DETAIL_FIELDS = [
@@ -64,18 +81,15 @@ const linkFor = (key, v) => {
 };
 
 // AVATAR (photo if available, otherwise first letter)
-function Avatar({ name, size = 42, uri }) {
-  if (uri) {
-    return (
-      <Image
-        source={{ uri }}
-        style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: "#E4E6EB" }}
-      />
-    );
-  }
+function Avatar({ name, size = 42, uri, online }) {
   const text = (name || "U").trim() || "U";
   const color = AVATAR_COLORS[text.charCodeAt(0) % AVATAR_COLORS.length];
-  return (
+  const inner = uri ? (
+    <Image
+      source={{ uri }}
+      style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: "#E4E6EB" }}
+    />
+  ) : (
     <View
       style={{
         width: size, height: size, borderRadius: size / 2, backgroundColor: color,
@@ -85,6 +99,19 @@ function Avatar({ name, size = 42, uri }) {
       <Text style={{ color: "#fff", fontWeight: "bold", fontSize: size * 0.42 }}>
         {text.charAt(0).toUpperCase()}
       </Text>
+    </View>
+  );
+  if (!online) return inner;
+  const dot = Math.max(10, Math.round(size * 0.28));
+  return (
+    <View style={{ width: size, height: size }}>
+      {inner}
+      <View
+        style={{
+          position: "absolute", right: 0, bottom: 0, width: dot, height: dot, borderRadius: dot / 2,
+          backgroundColor: "#31A24C", borderWidth: 2, borderColor: "#FFFFFF",
+        }}
+      />
     </View>
   );
 }
@@ -136,6 +163,39 @@ function PostVideo({ uri, style, autoSize = false }) {
   );
 }
 
+// VOICE MESSAGE PLAYER
+function VoiceBubble({ uri, mine }) {
+  const player = useAudioPlayer(uri);
+  const status = useAudioPlayerStatus(player);
+  const total = status.duration || 0;
+  const current = status.currentTime || 0;
+  const pct = total ? Math.min(100, (current / total) * 100) : 0;
+  const toggle = () => {
+    if (status.playing) player.pause();
+    else {
+      if (total && current >= total - 0.1) player.seekTo(0);
+      player.play();
+    }
+  };
+  const fmt = (t) => {
+    const sec = Math.round(t || 0);
+    return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+  };
+  return (
+    <View style={styles.voiceRow}>
+      <TouchableOpacity onPress={toggle} style={styles.voicePlay}>
+        <Ionicons name={status.playing ? "pause" : "play"} size={18} color={BLUE} />
+      </TouchableOpacity>
+      <View style={styles.voiceTrack}>
+        <View style={[styles.voiceFill, { width: pct + "%", backgroundColor: mine ? "#fff" : BLUE }]} />
+      </View>
+      <Text style={[styles.voiceTime, mine && { color: "#D6E6FF" }]}>
+        {fmt(status.playing || current ? current : total)}
+      </Text>
+    </View>
+  );
+}
+
 // STORY VIDEO (autoplay, muted loop)
 function StoryVideo({ uri }) {
   const player = useVideoPlayer(uri, (p) => { p.loop = true; p.play(); });
@@ -150,6 +210,8 @@ export default function App() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [otpStep, setOtpStep] = useState(false);
+  const [otpCode, setOtpCode] = useState("");
 
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState("");
@@ -181,6 +243,19 @@ export default function App() {
   const [chatUser, setChatUser] = useState(null);
   const [allMessages, setAllMessages] = useState([]);
   const [chatInput, setChatInput] = useState("");
+  const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const [recording, setRecording] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  const [sendingMedia, setSendingMedia] = useState(false);
+  const [showEmoji, setShowEmoji] = useState(false);
+  const [onlineIds, setOnlineIds] = useState({});
+
+  useEffect(() => {
+    if (!recording) return;
+    setRecSeconds(0);
+    const t = setInterval(() => setRecSeconds((x) => x + 1), 1000);
+    return () => clearInterval(t);
+  }, [recording]);
 
   // SETTINGS
   const [newName, setNewName] = useState("");
@@ -229,6 +304,42 @@ export default function App() {
   }, [notice]);
 
   useEffect(() => { chatUserRef.current = chatUser; }, [chatUser]);
+
+  // ONLINE STATUS (green dot) + LAST SEEN
+  useEffect(() => {
+    if (!me) { setOnlineIds({}); return; }
+
+    const channel = supabase.channel("online-users", { config: { presence: { key: me } } });
+    channel
+      .on("presence", { event: "sync" }, () => {
+        const state = channel.presenceState();
+        const map = {};
+        Object.keys(state).forEach((k) => { map[k] = true; });
+        setOnlineIds(map);
+      })
+      .subscribe(async (status) => {
+        if (status === "SUBSCRIBED") await channel.track({ at: Date.now() });
+      });
+
+    const beat = () => {
+      supabase.from("profiles").update({ last_seen: new Date().toISOString() }).eq("id", me)
+        .then(() => {}, () => {});
+    };
+    beat();
+    const timer = setInterval(beat, 60000);
+    if (Platform.OS === "web" && typeof window !== "undefined") {
+      window.addEventListener("beforeunload", beat);
+    }
+
+    return () => {
+      clearInterval(timer);
+      if (Platform.OS === "web" && typeof window !== "undefined") {
+        window.removeEventListener("beforeunload", beat);
+      }
+      beat();
+      supabase.removeChannel(channel);
+    };
+  }, [me]);
 
   // AUTO CLOSE REACTION PICKER
   useEffect(() => {
@@ -318,6 +429,17 @@ export default function App() {
   const avatarOf = (id) => profileMap[id]?.avatar_url || null;
   const followersOf = (id) => follows.filter((f) => f.following_id === id).map((f) => f.follower_id);
   const followingOf = (id) => follows.filter((f) => f.follower_id === id).map((f) => f.following_id);
+  const isOnline = (id) => !!onlineIds[id];
+  const activeText = (id) => {
+    if (onlineIds[id]) return "Active now";
+    const ls = profileMap[id]?.last_seen;
+    if (!ls) return "";
+    const diff = Date.now() - new Date(ls).getTime();
+    if (diff < 60000) return "Active just now";
+    if (diff < 3600000) return "Active " + Math.floor(diff / 60000) + "m ago";
+    if (diff < 86400000) return "Active " + Math.floor(diff / 3600000) + "h ago";
+    return "Active " + Math.floor(diff / 86400000) + "d ago";
+  };
   const iFollow = (id) => follows.some((f) => f.follower_id === me && f.following_id === id);
 
   const otherPeople = useMemo(() => profiles.filter((p) => p.id !== me), [profiles, me]);
@@ -413,7 +535,7 @@ export default function App() {
     // try with photo columns first; fall back if the SQL migration was not run yet
     let res = await supabase
       .from("profiles")
-      .select("id,name,avatar_url,cover_url,bio,lives_in,hometown,birthday,relationship,work,education,instagram,tiktok,youtube,linkedin,github")
+      .select("id,name,avatar_url,cover_url,bio,lives_in,hometown,birthday,relationship,work,education,instagram,tiktok,youtube,linkedin,github,last_seen")
       .order("name", { ascending: true });
     if (res.error) {
       res = await supabase.from("profiles").select("id,name").order("name", { ascending: true });
@@ -482,17 +604,33 @@ export default function App() {
   // ---------- AUTH ----------
   const handleAuth = async () => {
     setNotice("");
-    const cleanEmail = email.trim().toLowerCase();
+    const parsed = toLoginEmail(email);
+    const cleanEmail = parsed ? parsed.email : "";
 
-    if (!cleanEmail || !password.trim()) { showMessage("Email এবং Password দিতে হবে", "error"); return; }
+    if (!email.trim() || !password.trim()) { showMessage("Email/Mobile নাম্বার এবং Password দিতে হবে", "error"); return; }
+    if (!parsed) { showMessage("সঠিক Email বা Mobile নাম্বার দাও", "error"); return; }
     if (mode === "signup" && !name.trim()) { showMessage("তোমার নাম লিখো", "error"); return; }
     if (password.length < 6) { showMessage("Password কমপক্ষে 6 অক্ষরের হতে হবে", "error"); return; }
 
     setLoading(true);
     try {
+      if (mode === "signup" && !parsed.phone) {
+        // EMAIL signup -> send a code to the inbox first
+        const { error } = await supabase.auth.signInWithOtp({
+          email: cleanEmail,
+          options: { shouldCreateUser: true, data: { full_name: name.trim() } },
+        });
+        if (error) throw error;
+        setOtpCode("");
+        setOtpStep(true);
+        showMessage(cleanEmail + " এ কোড পাঠানো হয়েছে। Inbox/Spam দেখো।", "success");
+        return;
+      }
+
       if (mode === "signup") {
+        // MOBILE NUMBER signup -> no OTP, account is created directly
         const { data, error } = await supabase.auth.signUp({
-          email: cleanEmail, password, options: { data: { full_name: name.trim() } },
+          email: cleanEmail, password, options: { data: { full_name: name.trim(), ...(parsed.phone ? { phone: parsed.phone } : {}) } },
         });
         if (error) throw error;
         if (data.session) {
@@ -506,6 +644,51 @@ export default function App() {
         const { error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
         if (error) throw error;
       }
+    } catch (error) {
+      showMessage(error.message, "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const verifyEmailOtp = async () => {
+    const token = otpCode.trim();
+    const mail = email.trim().toLowerCase();
+    if (token.length < 6) { showMessage("Email এ আসা কোডটি লেখো", "error"); return; }
+
+    setLoading(true);
+    try {
+      let res = await supabase.auth.verifyOtp({ email: mail, token, type: "email" });
+      if (res.error) res = await supabase.auth.verifyOtp({ email: mail, token, type: "signup" });
+      if (res.error) throw res.error;
+
+      // email is verified and the user is signed in -> now save the password
+      const { error: pwError } = await supabase.auth.updateUser({
+        password,
+        data: { full_name: name.trim() },
+      });
+      if (pwError) throw pwError;
+
+      setOtpStep(false);
+      setOtpCode("");
+      setPassword("");
+      showMessage("Email Verify হয়েছে! Account তৈরি হয়েছে।", "success");
+    } catch (error) {
+      showMessage("Verify হয়নি: " + error.message, "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const resendEmailOtp = async () => {
+    setLoading(true);
+    try {
+      const { error } = await supabase.auth.signInWithOtp({
+        email: email.trim().toLowerCase(),
+        options: { shouldCreateUser: true, data: { full_name: name.trim() } },
+      });
+      if (error) throw error;
+      showMessage("নতুন কোড পাঠানো হয়েছে।", "success");
     } catch (error) {
       showMessage(error.message, "error");
     } finally {
@@ -947,23 +1130,88 @@ export default function App() {
     markRead(user.id);
   };
 
+  const insertMessage = async (payload) => {
+    const { data, error } = await supabase
+      .from("messages")
+      .insert({ sender_id: me, receiver_id: chatUser.id, read: false, content: "", ...payload })
+      .select()
+      .single();
+    if (error) throw error;
+    addMessage(data);
+  };
+
   const sendMessage = async () => {
     const content = chatInput.trim();
     if (!content || !chatUser || !me) return;
     setChatInput("");
-
-    const { data, error } = await supabase
-      .from("messages")
-      .insert({ sender_id: me, receiver_id: chatUser.id, content, read: false })
-      .select()
-      .single();
-
-    if (error) {
+    try {
+      await insertMessage({ content });
+    } catch (error) {
       setChatInput(content);
       showMessage("Message পাঠানো যায়নি: " + error.message, "error");
-      return;
     }
-    addMessage(data);
+  };
+
+  // PHOTO / VIDEO IN CHAT
+  const sendChatMedia = async () => {
+    if (!chatUser || !me) return;
+    try {
+      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) { showMessage("Gallery permission দিতে হবে", "error"); return; }
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images", "videos"], allowsEditing: false, quality: 0.8, videoMaxDuration: 60,
+      });
+      if (result.canceled || !result.assets?.length) return;
+
+      const a = result.assets[0];
+      if (a.fileSize && a.fileSize > MAX_VIDEO_MB * 1024 * 1024) {
+        showMessage("ফাইল " + MAX_VIDEO_MB + "MB এর বেশি হতে পারবে না", "error");
+        return;
+      }
+
+      setSendingMedia(true);
+      const type = a.type === "video" ? "video" : "image";
+      const url = await uploadMedia(a, type);
+      await insertMessage({ media_url: url, media_type: type });
+    } catch (error) {
+      showMessage("পাঠানো যায়নি: " + error.message, "error");
+    } finally {
+      setSendingMedia(false);
+    }
+  };
+
+  // VOICE MESSAGE
+  const startRecording = async () => {
+    try {
+      const permission = await AudioModule.requestRecordingPermissionsAsync();
+      if (!permission.granted) { showMessage("Microphone permission দিতে হবে", "error"); return; }
+      await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      await recorder.prepareToRecordAsync();
+      recorder.record();
+      setRecording(true);
+    } catch (error) {
+      showMessage("Record শুরু করা যায়নি: " + error.message, "error");
+    }
+  };
+
+  const stopRecording = async (send) => {
+    try {
+      setRecording(false);
+      await recorder.stop();
+      await setAudioModeAsync({ allowsRecording: false });
+      const uri = recorder.uri;
+      if (!send || !uri) return;
+
+      setSendingMedia(true);
+      const asset = { uri, mimeType: Platform.OS === "web" ? "audio/webm" : "audio/mp4" };
+      const url = await uploadMedia(asset, "audio");
+      await insertMessage({ media_url: url, media_type: "audio" });
+    } catch (error) {
+      showMessage("Voice পাঠানো যায়নি: " + error.message, "error");
+    } finally {
+      setSendingMedia(false);
+    }
   };
 
   // ---------- SETTINGS ----------
@@ -1263,7 +1511,7 @@ export default function App() {
           <Text style={styles.profileStat}>
             {list.length} {list.length === 1 ? "post" : "posts"}
           </Text>
-          {isMe ? <Text style={styles.profileEmail}>{session.user.email}</Text> : null}
+          {isMe ? <Text style={styles.profileEmail}>{session.user.user_metadata?.phone || session.user.email}</Text> : null}
 
           {!isMe ? (
             <View style={[styles.personButtons, { alignSelf: "stretch", marginTop: 12 }]}>
@@ -1434,6 +1682,44 @@ export default function App() {
           </Text>
           <Text style={styles.tagline}>Connect, Share & Grow 🌎</Text>
 
+          {otpStep ? (
+            <View style={styles.authCard}>
+              <Text style={styles.authTitle}>Verify your Email</Text>
+              <Text style={styles.authSubtitle}>
+                {email.trim().toLowerCase()} এ পাঠানো কোডটি লেখো
+              </Text>
+
+              {notice ? (
+                <Text style={[styles.notice, noticeType === "error" ? styles.errorNotice : styles.successNotice]}>
+                  {notice}
+                </Text>
+              ) : null}
+
+              <TextInput
+                style={[styles.input, { textAlign: "center", fontSize: 22, letterSpacing: 6 }]}
+                placeholder="------"
+                value={otpCode}
+                onChangeText={(v) => setOtpCode(v.replace(/[^0-9]/g, ""))}
+                keyboardType="number-pad"
+                maxLength={8}
+              />
+
+              <TouchableOpacity style={styles.loginButton} onPress={verifyEmailOtp} disabled={loading}>
+                {loading ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Verify & Create Account</Text>}
+              </TouchableOpacity>
+
+              <TouchableOpacity style={[styles.switchButton, { backgroundColor: "#E4E6EB" }]} onPress={resendEmailOtp} disabled={loading}>
+                <Text style={[styles.switchText, { color: "#050505" }]}>Resend code</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={{ alignItems: "center", marginTop: 14 }}
+                onPress={() => { setOtpStep(false); setOtpCode(""); setNotice(""); }}
+              >
+                <Text style={{ color: BLUE, fontWeight: "bold" }}>← Back</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
           <View style={styles.authCard}>
             <Text style={styles.authTitle}>{mode === "login" ? "Welcome Back!" : "Create Account"}</Text>
             <Text style={styles.authSubtitle}>
@@ -1452,10 +1738,9 @@ export default function App() {
 
             <TextInput
               style={styles.input}
-              placeholder="Email Address"
+              placeholder="Email or Mobile number"
               value={email}
               onChangeText={setEmail}
-              keyboardType="email-address"
               autoCapitalize="none"
               autoCorrect={false}
             />
@@ -1479,6 +1764,7 @@ export default function App() {
               </Text>
             </TouchableOpacity>
           </View>
+          )}
 
           <Text style={styles.footer}>ShakilHub © 2026</Text>
         </ScrollView>
@@ -1496,8 +1782,15 @@ export default function App() {
             <TouchableOpacity style={styles.backButton} onPress={() => setChatUser(null)}>
               <Ionicons name="arrow-back" size={24} color={BLUE} />
             </TouchableOpacity>
-            <Avatar name={chatUser.name} size={38} uri={avatarOf(chatUser.id)} />
-            <Text style={styles.chatTitle} numberOfLines={1}>{chatUser.name}</Text>
+            <Avatar name={chatUser.name} size={40} uri={avatarOf(chatUser.id)} online={isOnline(chatUser.id)} />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.chatTitle} numberOfLines={1}>{chatUser.name}</Text>
+              {activeText(chatUser.id) ? (
+                <Text style={[styles.chatStatus, isOnline(chatUser.id) && styles.chatStatusOn]}>
+                  {activeText(chatUser.id)}
+                </Text>
+              ) : null}
+            </View>
           </View>
 
           {noticeBar}
@@ -1521,7 +1814,14 @@ export default function App() {
               return (
                 <View key={m.id} style={[styles.bubbleRow, mine && styles.bubbleRowMine]}>
                   <View style={[styles.bubble, mine ? styles.bubbleMine : styles.bubbleTheirs]}>
-                    <Text style={[styles.bubbleText, mine && styles.bubbleTextMine]}>{m.content}</Text>
+                    {m.media_type === "image" ? (
+                      <Image source={{ uri: m.media_url }} style={styles.chatImage} resizeMode="cover" />
+                    ) : null}
+                    {m.media_type === "video" ? <PostVideo uri={m.media_url} style={styles.chatVideo} /> : null}
+                    {m.media_type === "audio" ? <VoiceBubble uri={m.media_url} mine={mine} /> : null}
+                    {m.content ? (
+                      <Text style={[styles.bubbleText, mine && styles.bubbleTextMine]}>{m.content}</Text>
+                    ) : null}
                     <Text style={[styles.bubbleTime, mine && styles.bubbleTimeMine]}>{formatClock(m.created_at)}</Text>
                   </View>
                 </View>
@@ -1529,19 +1829,70 @@ export default function App() {
             })}
           </ScrollView>
 
+          {showEmoji && !recording ? (
+            <View style={styles.emojiPanel}>
+              {["😀","😂","😍","🥰","😘","😎","🤔","😢","😭","😡","👍","👎","🙏","❤️","🔥","🎉","💯","😴","🤝","👏","😅","🤗","😇","🥳"].map((e) => (
+                <TouchableOpacity key={e} style={styles.emojiBtn} onPress={() => setChatInput((t) => t + e)}>
+                  <Text style={styles.emojiText}>{e}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          ) : null}
+
           <View style={styles.chatInputBar}>
-            <TextInput
-              style={styles.chatInput}
-              placeholder="Aa"
-              placeholderTextColor="#65676B"
-              value={chatInput}
-              onChangeText={setChatInput}
-              onSubmitEditing={sendMessage}
-              returnKeyType="send"
-            />
-            <TouchableOpacity style={styles.sendButton} onPress={sendMessage}>
-              <Ionicons name="send" size={24} color={BLUE} />
-            </TouchableOpacity>
+            {recording ? (
+              <>
+                <TouchableOpacity style={styles.sendButton} onPress={() => stopRecording(false)}>
+                  <Ionicons name="trash" size={24} color="#E41E3F" />
+                </TouchableOpacity>
+                <View style={styles.recBox}>
+                  <View style={styles.recDot} />
+                  <Text style={styles.recText}>
+                    Recording… {Math.floor(recSeconds / 60)}:{String(recSeconds % 60).padStart(2, "0")}
+                  </Text>
+                </View>
+                <TouchableOpacity style={styles.sendButton} onPress={() => stopRecording(true)}>
+                  <Ionicons name="send" size={24} color={BLUE} />
+                </TouchableOpacity>
+              </>
+            ) : (
+              <>
+                <TouchableOpacity style={styles.sendButton} onPress={startRecording} disabled={sendingMedia}>
+                  <Ionicons name="mic" size={25} color={BLUE} />
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.sendButton} onPress={sendChatMedia} disabled={sendingMedia}>
+                  <Ionicons name="image" size={25} color={BLUE} />
+                </TouchableOpacity>
+                <View style={styles.chatInputWrap}>
+                  <TextInput
+                    style={styles.chatInputInner}
+                    placeholder="Aa"
+                    placeholderTextColor="#65676B"
+                    value={chatInput}
+                    onChangeText={setChatInput}
+                    onSubmitEditing={sendMessage}
+                    returnKeyType="send"
+                  />
+                  <TouchableOpacity onPress={() => setShowEmoji((v) => !v)}>
+                    <Ionicons name="happy" size={24} color={BLUE} />
+                  </TouchableOpacity>
+                </View>
+                {sendingMedia ? (
+                  <ActivityIndicator color={BLUE} style={{ padding: 6 }} />
+                ) : chatInput.trim() ? (
+                  <TouchableOpacity style={styles.sendButton} onPress={sendMessage}>
+                    <Ionicons name="send" size={24} color={BLUE} />
+                  </TouchableOpacity>
+                ) : (
+                  <TouchableOpacity
+                    style={styles.sendButton}
+                    onPress={() => insertMessage({ content: "👍" }).catch((e) => showMessage("পাঠানো যায়নি: " + e.message, "error"))}
+                  >
+                    <Ionicons name="thumbs-up" size={26} color={BLUE} />
+                  </TouchableOpacity>
+                )}
+              </>
+            )}
           </View>
         </View>
       </KeyboardAvoidingView>
@@ -1568,7 +1919,7 @@ export default function App() {
               <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.peopleStrip}>
                 {otherPeople.map((p) => (
                   <TouchableOpacity key={p.id} style={styles.peopleItem} onPress={() => openChat(p)}>
-                    <Avatar name={p.name} size={56} uri={p.avatar_url} />
+                    <Avatar name={p.name} size={56} uri={p.avatar_url} online={isOnline(p.id)} />
                     <Text style={styles.peopleName} numberOfLines={1}>{p.name}</Text>
                   </TouchableOpacity>
                 ))}
@@ -1588,14 +1939,14 @@ export default function App() {
             ) : (
               conversations.map((c) => (
                 <TouchableOpacity key={c.id} style={styles.convoRow} onPress={() => openChat(c.user)}>
-                  <Avatar name={c.user.name} size={52} uri={c.user.avatar_url} />
+                  <Avatar name={c.user.name} size={52} uri={c.user.avatar_url} online={isOnline(c.id)} />
                   <View style={styles.convoInfo}>
                     <Text style={[styles.convoName, c.unread > 0 && styles.convoUnread]} numberOfLines={1}>
                       {c.user.name}
                     </Text>
                     <Text style={[styles.convoLast, c.unread > 0 && styles.convoUnread]} numberOfLines={1}>
                       {c.last.sender_id === me ? "You: " : ""}
-                      {c.last.content} · {formatDate(c.last.created_at)}
+                      {c.last.media_type === "image" ? "📷 Photo" : c.last.media_type === "video" ? "🎥 Video" : c.last.media_type === "audio" ? "🎤 Voice message" : c.last.content} · {formatDate(c.last.created_at)}
                     </Text>
                   </View>
                   {c.unread > 0 ? <View style={styles.unreadDot} /> : null}
@@ -1799,7 +2150,7 @@ export default function App() {
               otherPeople.map((p) => (
                 <View key={p.id} style={styles.personRow}>
                   <TouchableOpacity onPress={() => openProfile(p.id)}>
-                    <Avatar name={p.name} size={60} uri={p.avatar_url} />
+                    <Avatar name={p.name} size={60} uri={p.avatar_url} online={isOnline(p.id)} />
                   </TouchableOpacity>
                   <View style={styles.personInfo}>
                     <TouchableOpacity onPress={() => openProfile(p.id)}>
@@ -2303,6 +2654,23 @@ const styles = StyleSheet.create({
   bubble: { maxWidth: "78%", paddingVertical: 8, paddingHorizontal: 13, borderRadius: 18 },
   bubbleMine: { backgroundColor: BLUE, borderBottomRightRadius: 4 },
   bubbleTheirs: { backgroundColor: "#E4E6EB", borderBottomLeftRadius: 4 },
+  chatImage: { width: 220, height: 260, borderRadius: 12, backgroundColor: "#E4E6EB" },
+  chatVideo: { width: 220, height: 260, borderRadius: 12, backgroundColor: "#000" },
+  voiceRow: { flexDirection: "row", alignItems: "center", gap: 8, width: 200 },
+  voicePlay: { width: 32, height: 32, borderRadius: 16, backgroundColor: "#fff", alignItems: "center", justifyContent: "center" },
+  voiceTrack: { flex: 1, height: 4, borderRadius: 2, backgroundColor: "rgba(0,0,0,0.2)", overflow: "hidden" },
+  voiceFill: { height: 4 },
+  voiceTime: { fontSize: 12, color: "#65676B", width: 36 },
+  recBox: { flex: 1, flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "#F0F2F5", borderRadius: 22, paddingHorizontal: 16, paddingVertical: 12 },
+  recDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: "#E41E3F" },
+  recText: { color: "#050505", fontSize: 15 },
+  chatStatus: { fontSize: 12, color: "#65676B", marginTop: 1 },
+  chatStatusOn: { color: "#31A24C", fontWeight: "600" },
+  chatInputWrap: { flex: 1, flexDirection: "row", alignItems: "center", backgroundColor: "#F0F2F5", borderRadius: 22, paddingHorizontal: 14, gap: 8 },
+  chatInputInner: { flex: 1, paddingVertical: 10, fontSize: 15, color: "#050505", ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
+  emojiPanel: { flexDirection: "row", flexWrap: "wrap", padding: 8, borderTopWidth: 1, borderTopColor: "#E4E6EB", backgroundColor: "#FFFFFF" },
+  emojiBtn: { padding: 6 },
+  emojiText: { fontSize: 26 },
   bubbleText: { fontSize: 15, color: "#050505" },
   bubbleTextMine: { color: "#FFFFFF" },
   bubbleTime: { fontSize: 10, color: "#65676B", marginTop: 3 },
