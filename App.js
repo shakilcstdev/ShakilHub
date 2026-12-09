@@ -16,6 +16,16 @@ const BLUE = "#1877F2";
 const BUCKET = "post-images";
 const MAX_VIDEO_MB = 50;
 const STORY_MS = 6000;
+// WebRTC servers for calls. STUN works on most networks; add a TURN server (free tier at metered.ca etc.)
+// through EXPO_PUBLIC_TURN_URL / EXPO_PUBLIC_TURN_USER / EXPO_PUBLIC_TURN_PASS for strict mobile networks.
+const ICE_SERVERS = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }];
+if (process.env.EXPO_PUBLIC_TURN_URL) {
+  ICE_SERVERS.push({
+    urls: process.env.EXPO_PUBLIC_TURN_URL.split(","),
+    username: process.env.EXPO_PUBLIC_TURN_USER,
+    credential: process.env.EXPO_PUBLIC_TURN_PASS,
+  });
+}
 const MSG_REACTIONS = ["👍", "❤️", "😆", "😮", "😢", "😡"];
 const EDIT_WINDOW_MS = 5 * 60 * 1000; // messages can be edited for 5 minutes
 const STORY_BGS = ["#1877F2", "#8E44AD", "#E41E3F", "#F5A623", "#00A5A5", "#2E7D32", "#222B45"];
@@ -161,6 +171,89 @@ function PostVideo({ uri, style, autoSize = false }) {
   return (
     <View style={styles.videoBox} onLayout={(e) => setWidth(e.nativeEvent.layout.width)}>
       <VideoView player={player} style={{ width: "100%", height }} nativeControls contentFit="contain" />
+    </View>
+  );
+}
+
+// CALL: video / audio elements (web only)
+function StreamVideo({ stream, muted, mirror }) {
+  const ref = useRef(null);
+  useEffect(() => { if (ref.current) ref.current.srcObject = stream || null; }, [stream]);
+  return React.createElement("video", {
+    ref, autoPlay: true, playsInline: true, muted: !!muted,
+    style: { width: "100%", height: "100%", objectFit: "cover", transform: mirror ? "scaleX(-1)" : "none", backgroundColor: "#000" },
+  });
+}
+function StreamAudio({ stream }) {
+  const ref = useRef(null);
+  useEffect(() => { if (ref.current) ref.current.srcObject = stream || null; }, [stream]);
+  return React.createElement("audio", { ref, autoPlay: true });
+}
+
+function CallView({ call, incoming, localStream, remoteStream, secs, muted, camOff, onAccept, onDecline, onEnd, onMute, onCam }) {
+  const fmt = (t) => Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0");
+
+  if (incoming && !call) {
+    return (
+      <View style={styles.callOverlay}>
+        <View style={styles.callCenter}>
+          <Avatar name={incoming.name} size={110} />
+          <Text style={styles.callName}>{incoming.name}</Text>
+          <Text style={styles.callSub}>Incoming {incoming.kind === "video" ? "video" : "audio"} call…</Text>
+        </View>
+        <View style={styles.callBtns}>
+          <TouchableOpacity style={[styles.callBtn, { backgroundColor: "#E41E3F" }]} onPress={onDecline}>
+            <Ionicons name="call" size={28} color="#fff" style={{ transform: [{ rotate: "135deg" }] }} />
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.callBtn, { backgroundColor: "#31A24C" }]} onPress={onAccept}>
+            <Ionicons name={incoming.kind === "video" ? "videocam" : "call"} size={28} color="#fff" />
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
+
+  if (!call) return null;
+  const video = call.kind === "video";
+  const status = call.status === "connected" ? fmt(secs) : call.status === "calling" ? "Calling…" : "Connecting…";
+
+  return (
+    <View style={styles.callOverlay}>
+      {video && remoteStream ? (
+        <View style={styles.callRemote}><StreamVideo stream={remoteStream} /></View>
+      ) : null}
+      {!video && remoteStream ? <StreamAudio stream={remoteStream} /> : null}
+
+      {video && remoteStream ? (
+        <View style={styles.callTopInfo}>
+          <Text style={styles.callName}>{call.peerName}</Text>
+          <Text style={styles.callSub}>{status}</Text>
+        </View>
+      ) : (
+        <View style={styles.callCenter}>
+          <Avatar name={call.peerName} size={110} />
+          <Text style={styles.callName}>{call.peerName}</Text>
+          <Text style={styles.callSub}>{status}</Text>
+        </View>
+      )}
+
+      {video && localStream && !camOff ? (
+        <View style={styles.callLocal}><StreamVideo stream={localStream} muted mirror /></View>
+      ) : null}
+
+      <View style={styles.callBtns}>
+        <TouchableOpacity style={[styles.callBtn, muted && { backgroundColor: "#fff" }]} onPress={onMute}>
+          <Ionicons name={muted ? "mic-off" : "mic"} size={26} color={muted ? "#111" : "#fff"} />
+        </TouchableOpacity>
+        {video ? (
+          <TouchableOpacity style={[styles.callBtn, camOff && { backgroundColor: "#fff" }]} onPress={onCam}>
+            <Ionicons name={camOff ? "videocam-off" : "videocam"} size={26} color={camOff ? "#111" : "#fff"} />
+          </TouchableOpacity>
+        ) : null}
+        <TouchableOpacity style={[styles.callBtn, { backgroundColor: "#E41E3F" }]} onPress={onEnd}>
+          <Ionicons name="call" size={28} color="#fff" style={{ transform: [{ rotate: "135deg" }] }} />
+        </TouchableOpacity>
+      </View>
     </View>
   );
 }
@@ -1257,6 +1350,268 @@ export default function App() {
     markRead(user.id);
   };
 
+  // ---------- AUDIO / VIDEO CALLS (WebRTC, works in web browsers) ----------
+  const [call, setCall] = useState(null);
+  const [incoming, setIncoming] = useState(null);
+  const [localStream, setLocalStream] = useState(null);
+  const [remoteStream, setRemoteStream] = useState(null);
+  const [callSecs, setCallSecs] = useState(0);
+  const [muted, setMuted] = useState(false);
+  const [camOff, setCamOff] = useState(false);
+  const callRef = useRef(null);
+  const incomingRef = useRef(null);
+  const pcRef = useRef(null);
+  const localRef = useRef(null);
+  const roomRef = useRef(null);
+  const pendingIce = useRef([]);
+  const ringTimer = useRef(null);
+  const connectedAt = useRef(0);
+
+  const updateCall = (c) => { callRef.current = c; setCall(c); };
+  const getLocalMedia = (kind) =>
+    navigator.mediaDevices.getUserMedia({ audio: true, video: kind === "video" ? { facingMode: "user" } : false });
+
+  const teardownCall = () => {
+    clearTimeout(ringTimer.current);
+    try { if (pcRef.current) pcRef.current.close(); } catch (e) {}
+    pcRef.current = null;
+    if (localRef.current) localRef.current.getTracks().forEach((t) => t.stop());
+    localRef.current = null;
+    if (roomRef.current) { supabase.removeChannel(roomRef.current); roomRef.current = null; }
+    pendingIce.current = [];
+    connectedAt.current = 0;
+    setLocalStream(null); setRemoteStream(null); setMuted(false); setCamOff(false); setCallSecs(0);
+    callRef.current = null;
+    setCall(null);
+  };
+
+  const sendInviteEvent = async (peerId, event, payload) => {
+    try {
+      const ch = supabase.channel("invite-" + peerId);
+      await new Promise((resolve) => {
+        ch.subscribe((st) => { if (st === "SUBSCRIBED") resolve(); });
+        setTimeout(resolve, 3000);
+      });
+      await ch.send({ type: "broadcast", event, payload });
+      setTimeout(() => supabase.removeChannel(ch), 1500);
+    } catch (e) { console.log("invite send error", e); }
+  };
+
+  const logCall = async (c, secs) => {
+    if (!c || c.role !== "caller") return;
+    const icon = c.kind === "video" ? "📹" : "📞";
+    const label = c.kind === "video" ? "video call" : "audio call";
+    const text = secs > 0
+      ? icon + " " + (c.kind === "video" ? "Video" : "Audio") + " call · " + Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0")
+      : icon + " Missed " + label;
+    const { data } = await supabase
+      .from("messages")
+      .insert({ sender_id: me, receiver_id: c.peerId, content: text, read: false })
+      .select()
+      .single();
+    if (data) addMessage(data);
+  };
+
+  const finishCall = (notifyPeer) => {
+    const c = callRef.current;
+    if (!c) { teardownCall(); return; }
+    const secs = connectedAt.current ? Math.round((Date.now() - connectedAt.current) / 1000) : 0;
+    if (notifyPeer && roomRef.current) {
+      try { roomRef.current.send({ type: "broadcast", event: "end", payload: {} }); } catch (e) {}
+    }
+    if (notifyPeer && c.status === "calling") sendInviteEvent(c.peerId, "cancel", { callId: c.callId });
+    logCall(c, secs).catch(() => {});
+    if (notifyPeer) setTimeout(teardownCall, 250);
+    else teardownCall();
+  };
+
+  const flushIce = async () => {
+    const pc = pcRef.current;
+    if (!pc) return;
+    for (const c of pendingIce.current) { try { await pc.addIceCandidate(c); } catch (e) {} }
+    pendingIce.current = [];
+  };
+
+  const createPeer = (stream) => {
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    pc.onicecandidate = (e) => {
+      if (e.candidate && roomRef.current) {
+        roomRef.current.send({ type: "broadcast", event: "ice", payload: { c: e.candidate.toJSON() } });
+      }
+    };
+    pc.ontrack = (e) => setRemoteStream(e.streams[0]);
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "connected" && callRef.current && !connectedAt.current) {
+        connectedAt.current = Date.now();
+        updateCall({ ...callRef.current, status: "connected" });
+      }
+      if (pc.connectionState === "failed") {
+        showMessage("কল সংযোগ হয়নি। দুজনের ইন্টারনেট দেখো (কিছু নেটওয়ার্কে TURN সার্ভার লাগে)।", "error");
+        finishCall(true);
+      }
+    };
+    stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+    pcRef.current = pc;
+  };
+
+  const joinRoom = async (peerId) => {
+    const ch = supabase.channel("call-" + [me, peerId].sort().join("_"));
+    ch.on("broadcast", { event: "accept" }, async () => {
+      const pc = pcRef.current;
+      if (!pc || !callRef.current) return;
+      clearTimeout(ringTimer.current);
+      updateCall({ ...callRef.current, status: "connecting" });
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      ch.send({ type: "broadcast", event: "offer", payload: { sdp: pc.localDescription } });
+    });
+    ch.on("broadcast", { event: "offer" }, async ({ payload }) => {
+      const pc = pcRef.current;
+      if (!pc) return;
+      await pc.setRemoteDescription(payload.sdp);
+      await flushIce();
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      ch.send({ type: "broadcast", event: "answer", payload: { sdp: pc.localDescription } });
+    });
+    ch.on("broadcast", { event: "answer" }, async ({ payload }) => {
+      const pc = pcRef.current;
+      if (!pc) return;
+      await pc.setRemoteDescription(payload.sdp);
+      await flushIce();
+    });
+    ch.on("broadcast", { event: "ice" }, async ({ payload }) => {
+      const pc = pcRef.current;
+      if (pc && pc.remoteDescription) { try { await pc.addIceCandidate(payload.c); } catch (e) {} }
+      else pendingIce.current.push(payload.c);
+    });
+    ch.on("broadcast", { event: "end" }, () => finishCall(false));
+
+    await new Promise((resolve) => {
+      ch.subscribe((st) => { if (st === "SUBSCRIBED") resolve(); });
+      setTimeout(resolve, 4000);
+    });
+    roomRef.current = ch;
+  };
+
+  const startCall = async (kind) => {
+    if (!chatUser) return;
+    if (Platform.OS !== "web" || typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      showMessage("Call এখন শুধু ওয়েব ব্রাউজারে (Chrome/Safari) কাজ করে", "error");
+      return;
+    }
+    if (callRef.current || incomingRef.current) { showMessage("আরেকটি কল চলছে", "error"); return; }
+
+    const peer = chatUser;
+    const callId = String(Date.now());
+    try {
+      const stream = await getLocalMedia(kind);
+      localRef.current = stream;
+      setLocalStream(stream);
+      updateCall({ peerId: peer.id, peerName: peer.name, kind, status: "calling", role: "caller", callId });
+      await joinRoom(peer.id);
+      createPeer(stream);
+      await sendInviteEvent(peer.id, "invite", { from: me, name: userName, kind, callId });
+      ringTimer.current = setTimeout(() => {
+        if (callRef.current?.status === "calling") {
+          showMessage("কেউ উত্তর দেয়নি");
+          finishCall(true);
+        }
+      }, 45000);
+    } catch (e) {
+      teardownCall();
+      showMessage("Camera/Mic চালু করা যায়নি: " + e.message, "error");
+    }
+  };
+
+  const acceptCall = async () => {
+    const inv = incomingRef.current;
+    if (!inv) return;
+    incomingRef.current = null;
+    setIncoming(null);
+    try {
+      const stream = await getLocalMedia(inv.kind);
+      localRef.current = stream;
+      setLocalStream(stream);
+      updateCall({ peerId: inv.from, peerName: inv.name, kind: inv.kind, status: "connecting", role: "callee", callId: inv.callId });
+      await joinRoom(inv.from);
+      createPeer(stream);
+      roomRef.current.send({ type: "broadcast", event: "accept", payload: {} });
+    } catch (e) {
+      teardownCall();
+      sendInviteEvent(inv.from, "reject", { callId: inv.callId });
+      showMessage("Camera/Mic চালু করা যায়নি: " + e.message, "error");
+    }
+  };
+
+  const declineCall = () => {
+    const inv = incomingRef.current;
+    incomingRef.current = null;
+    setIncoming(null);
+    if (inv) sendInviteEvent(inv.from, "reject", { callId: inv.callId });
+  };
+
+  const toggleMute = () => {
+    const tr = localRef.current?.getAudioTracks()[0];
+    if (tr) { tr.enabled = !tr.enabled; setMuted(!tr.enabled); }
+  };
+  const toggleCam = () => {
+    const tr = localRef.current?.getVideoTracks()[0];
+    if (tr) { tr.enabled = !tr.enabled; setCamOff(!tr.enabled); }
+  };
+
+  // listen for incoming calls on my own channel
+  useEffect(() => {
+    if (!me || Platform.OS !== "web") return;
+    const ch = supabase
+      .channel("invite-" + me)
+      .on("broadcast", { event: "invite" }, ({ payload }) => {
+        if (callRef.current || incomingRef.current) return;
+        incomingRef.current = payload;
+        setIncoming(payload);
+      })
+      .on("broadcast", { event: "cancel" }, ({ payload }) => {
+        if (incomingRef.current && incomingRef.current.callId === payload.callId) {
+          incomingRef.current = null;
+          setIncoming(null);
+        }
+      })
+      .on("broadcast", { event: "reject" }, () => {
+        if (callRef.current && callRef.current.status === "calling") {
+          showMessage("কল রিজেক্ট করা হয়েছে");
+          finishCall(false);
+        }
+      })
+      .subscribe();
+    return () => { supabase.removeChannel(ch); };
+  }, [me]);
+
+  // call timer
+  useEffect(() => {
+    if (call?.status !== "connected") return;
+    setCallSecs(0);
+    const t = setInterval(() => setCallSecs((x) => x + 1), 1000);
+    return () => clearInterval(t);
+  }, [call?.status]);
+
+  const callOverlay =
+    Platform.OS === "web" && (call || incoming) ? (
+      <CallView
+        call={call}
+        incoming={incoming}
+        localStream={localStream}
+        remoteStream={remoteStream}
+        secs={callSecs}
+        muted={muted}
+        camOff={camOff}
+        onAccept={acceptCall}
+        onDecline={declineCall}
+        onEnd={() => finishCall(true)}
+        onMute={toggleMute}
+        onCam={toggleCam}
+      />
+    ) : null;
+
   // ---------- MESSAGE ACTIONS (react / edit within 5 min / unsend) ----------
   const canEdit = (m) =>
     !!m && m.sender_id === me && !m.deleted && !m.media_type && !!m.content &&
@@ -2002,6 +2357,12 @@ export default function App() {
                 </Text>
               ) : null}
             </View>
+            <TouchableOpacity style={styles.hdrCall} onPress={() => startCall("audio")}>
+              <Ionicons name="call" size={22} color={BLUE} />
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.hdrCall} onPress={() => startCall("video")}>
+              <Ionicons name="videocam" size={25} color={BLUE} />
+            </TouchableOpacity>
           </View>
 
           {noticeBar}
@@ -2158,6 +2519,8 @@ export default function App() {
           </View>
         </View>
 
+        {callOverlay}
+
         {/* MESSAGE MENU: react / edit / unsend */}
         {msgMenu ? (
           <View style={styles.mmOverlay}>
@@ -2213,6 +2576,7 @@ export default function App() {
     return (
       <View style={styles.app}>
         <StatusBar barStyle="dark-content" />
+        {callOverlay}
         <View style={styles.messengerWrap}>
           <View style={styles.chatHeader}>
             <TouchableOpacity style={styles.backButton} onPress={() => setShowMessenger(false)}>
@@ -2609,6 +2973,8 @@ export default function App() {
 
         <View style={{ height: 30 }} />
       </ScrollView>
+
+      {callOverlay}
 
       {/* CREATE STORY */}
       {creating ? (
@@ -3072,6 +3438,16 @@ const styles = StyleSheet.create({
   bubble: { maxWidth: "78%", paddingVertical: 8, paddingHorizontal: 13, borderRadius: 18 },
   bubbleMine: { backgroundColor: BLUE, borderBottomRightRadius: 4 },
   bubbleTheirs: { backgroundColor: "#E4E6EB", borderBottomLeftRadius: 4 },
+  hdrCall: { padding: 8 },
+  callOverlay: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "#111", zIndex: 300, alignItems: "center", justifyContent: "space-between", paddingVertical: 40 },
+  callCenter: { flex: 1, alignItems: "center", justifyContent: "center", gap: 10 },
+  callName: { color: "#fff", fontSize: 26, fontWeight: "bold", marginTop: 6 },
+  callSub: { color: "#C9CCD1", fontSize: 16 },
+  callRemote: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0 },
+  callTopInfo: { position: "absolute", top: 24, left: 20 },
+  callLocal: { position: "absolute", top: 20, right: 16, width: 110, height: 160, borderRadius: 14, overflow: "hidden", borderWidth: 2, borderColor: "#fff" },
+  callBtns: { flexDirection: "row", gap: 22, alignItems: "center", justifyContent: "center", zIndex: 5 },
+  callBtn: { width: 64, height: 64, borderRadius: 32, backgroundColor: "rgba(255,255,255,0.2)", alignItems: "center", justifyContent: "center" },
   moreMsg: { padding: 6, alignSelf: "center" },
   bubbleDeleted: { borderWidth: 1, borderColor: "#CED0D4", borderRadius: 18, paddingVertical: 8, paddingHorizontal: 13 },
   bubbleDeletedText: { color: "#65676B", fontSize: 14, fontStyle: "italic" },
