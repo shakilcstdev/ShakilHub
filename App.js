@@ -26,6 +26,14 @@ if (process.env.EXPO_PUBLIC_TURN_URL) {
     credential: process.env.EXPO_PUBLIC_TURN_PASS,
   });
 }
+const PRIVACY = {
+  public: { icon: "earth", label: "Public" },
+  followers: { icon: "people", label: "Followers" },
+  me: { icon: "lock-closed", label: "Only me" },
+};
+const PRIVACY_ORDER = ["public", "followers", "me"];
+const REPORT_REASONS = ["Spam", "Harassment / Bullying", "Nudity", "False information", "Violence", "Other"];
+const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const MSG_REACTIONS = ["👍", "❤️", "😆", "😮", "😢", "😡"];
 const EDIT_WINDOW_MS = 5 * 60 * 1000; // messages can be edited for 5 minutes
 const STORY_BGS = ["#1877F2", "#8E44AD", "#E41E3F", "#F5A623", "#00A5A5", "#2E7D32", "#222B45"];
@@ -172,6 +180,28 @@ function PostVideo({ uri, style, autoSize = false }) {
     <View style={styles.videoBox} onLayout={(e) => setWidth(e.nativeEvent.layout.width)}>
       <VideoView player={player} style={{ width: "100%", height }} nativeControls contentFit="contain" />
     </View>
+  );
+}
+
+// REELS: one full-screen looping video, plays only while it is the visible one
+function ReelVideo({ uri, active }) {
+  const player = useVideoPlayer(uri, (p) => { p.loop = true; });
+  const [manualPause, setManualPause] = useState(false);
+  useEffect(() => {
+    try {
+      if (active && !manualPause) player.play();
+      else player.pause();
+    } catch (e) {}
+  }, [active, manualPause]);
+  return (
+    <Pressable style={{ width: "100%", height: "100%" }} onPress={() => setManualPause((v) => !v)}>
+      <VideoView player={player} style={{ width: "100%", height: "100%" }} contentFit="cover" nativeControls={false} />
+      {manualPause && active ? (
+        <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center" }} pointerEvents="none">
+          <Ionicons name="play" size={72} color="rgba(255,255,255,0.85)" />
+        </View>
+      ) : null}
+    </Pressable>
   );
 }
 
@@ -348,6 +378,25 @@ export default function App() {
   const [msgMenu, setMsgMenu] = useState(null);   // message whose menu is open
   const [editingMsg, setEditingMsg] = useState(null);
 
+  // SOCIAL EXTRAS
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchText, setSearchText] = useState("");
+  const [searchTab, setSearchTab] = useState("people");
+  const [postPrivacy, setPostPrivacy] = useState("public");
+  const [mentionsDraft, setMentionsDraft] = useState([]);
+  const [shareTarget, setShareTarget] = useState(null);
+  const [shareCaption, setShareCaption] = useState("");
+  const [editingPost, setEditingPost] = useState(null); // { id, text }
+  const [replyTo, setReplyTo] = useState(null); // { postId, commentId, name }
+  const [commentLikes, setCommentLikes] = useState([]);
+  const [saved, setSaved] = useState([]); // post ids (strings)
+  const [blocks, setBlocks] = useState([]); // user ids I blocked
+  const [reportTarget, setReportTarget] = useState(null); // { type, id }
+  const [friendReqs, setFriendReqs] = useState([]);
+  const [reelH, setReelH] = useState(0);
+  const [reelIdx, setReelIdx] = useState(0);
+  const [menuView, setMenuView] = useState(null); // "saved" | "blocked" | null
+
   useEffect(() => {
     if (!recording) return;
     setRecSeconds(0);
@@ -477,7 +526,7 @@ export default function App() {
     if (!me) {
       setPosts([]); setLikes({}); setLikeCounts({}); setCommentCounts({});
       setProfiles([]); setAllMessages([]); setNotifications([]);
-      setChatUser(null); setShowMessenger(false); setViewUserId(null); setFollows([]); setStories([]); setViewer(null);
+      setChatUser(null); setShowMessenger(false); setViewUserId(null); setFollows([]); setStories([]); setViewer(null); setSaved([]); setBlocks([]); setFriendReqs([]);
       return;
     }
 
@@ -495,6 +544,7 @@ export default function App() {
     fetchFollows();
     fetchStories();
     fetchReactions();
+    fetchExtras();
 
     const channel = supabase
       .channel("messages-" + me)
@@ -551,6 +601,26 @@ export default function App() {
   const avatarOf = (id) => profileMap[id]?.avatar_url || null;
   const followersOf = (id) => follows.filter((f) => f.following_id === id).map((f) => f.follower_id);
   const followingOf = (id) => follows.filter((f) => f.follower_id === id).map((f) => f.following_id);
+  const isBlocked = (id) => blocks.includes(id);
+  const canSee = (post) =>
+    post.user_id === me ||
+    ((!post.privacy || post.privacy === "public" || (post.privacy === "followers" && follows.some((f) => f.follower_id === me && f.following_id === post.user_id))) &&
+      !blocks.includes(post.user_id));
+  const visiblePosts = posts.filter(canSee);
+  const postById = (id) => posts.find((x) => String(x.id) === String(id));
+
+  const friendStatus = (id) => {
+    const r = friendReqs.find(
+      (x) => (x.sender_id === me && x.receiver_id === id) || (x.sender_id === id && x.receiver_id === me)
+    );
+    if (!r) return { state: "none" };
+    if (r.status === "accepted") return { state: "friends", row: r };
+    return { state: r.sender_id === me ? "sent" : "received", row: r };
+  };
+  const friendCount = (id) =>
+    friendReqs.filter((x) => x.status === "accepted" && (x.sender_id === id || x.receiver_id === id)).length;
+  const incomingReqs = friendReqs.filter((x) => x.status === "pending" && x.receiver_id === me);
+
   const isOnline = (id) => !!onlineIds[id];
   const activeText = (id) => {
     if (onlineIds[id]) return "Active now";
@@ -564,7 +634,7 @@ export default function App() {
   };
   const iFollow = (id) => follows.some((f) => f.follower_id === me && f.following_id === id);
 
-  const otherPeople = useMemo(() => profiles.filter((p) => p.id !== me), [profiles, me]);
+  const otherPeople = useMemo(() => profiles.filter((p) => p.id !== me && !blocks.includes(p.id)), [profiles, me, blocks]);
 
   const storyGroups = useMemo(() => {
     const by = {};
@@ -680,6 +750,17 @@ export default function App() {
     const { data, error } = await supabase.from("follows").select("follower_id,following_id");
     if (error) { console.log("Follows load error:", error.message); return; }
     setFollows(data || []);
+  };
+
+  const fetchExtras = async () => {
+    const [sv, bl, fr] = await Promise.all([
+      supabase.from("saved_posts").select("post_id").eq("user_id", me),
+      supabase.from("blocks").select("blocked_id").eq("blocker_id", me),
+      supabase.from("friend_requests").select("id,sender_id,receiver_id,status"),
+    ]);
+    if (!sv.error) setSaved((sv.data || []).map((x) => String(x.post_id)));
+    if (!bl.error) setBlocks((bl.data || []).map((x) => x.blocked_id));
+    if (!fr.error) setFriendReqs(fr.data || []);
   };
 
   const fetchReactions = async () => {
@@ -1216,12 +1297,17 @@ export default function App() {
 
       const { data, error } = await supabase
         .from("posts")
-        .insert({ user_id: me, user_name: userName, content: postText.trim(), image_url: imageUrl, video_url: videoUrl })
+        .insert({
+          user_id: me, user_name: userName, content: postText.trim(), image_url: imageUrl, video_url: videoUrl,
+          privacy: postPrivacy,
+          mentions: mentionsDraft.filter((m) => postText.includes("@" + m.name)),
+        })
         .select()
         .single();
       if (error) throw error;
 
       setPosts((previous) => [data, ...previous]);
+      setMentionsDraft([]);
       setPostText("");
       setSelectedImage(null);
       setSelectedVideo(null);
@@ -1242,6 +1328,252 @@ export default function App() {
       showMessage("Post মুছে ফেলা হয়েছে", "success");
     } catch (error) {
       showMessage("Post মুছা যায়নি: " + error.message, "error");
+    }
+  };
+
+  // ---------- SEARCH / SHARE / SAVE / BLOCK / REPORT / FRIENDS ----------
+  const openSearch = (q) => {
+    setSearchText(q || "");
+    setSearchTab(q && q.startsWith("#") ? "posts" : "people");
+    setShowSearch(true);
+  };
+
+  const renderRich = (text, mentions, baseStyle) => {
+    if (!text) return null;
+    const names = (mentions || []).map((m) => m.name).filter(Boolean);
+    const pattern = names.length
+      ? "(" + names.map((n) => "@" + escapeRe(n)).join("|") + "|#[^\\s#@]+)"
+      : "(#[^\\s#@]+)";
+    const parts = text.split(new RegExp(pattern, "g"));
+    return (
+      <Text style={baseStyle}>
+        {parts.map((part, i) => {
+          if (part.startsWith("#")) {
+            return <Text key={i} style={styles.richLink} onPress={() => openSearch(part)}>{part}</Text>;
+          }
+          if (part.startsWith("@")) {
+            const m = (mentions || []).find((x) => "@" + x.name === part);
+            if (m) return <Text key={i} style={styles.richLink} onPress={() => openProfile(m.id)}>{part}</Text>;
+          }
+          return part;
+        })}
+      </Text>
+    );
+  };
+
+  // search results
+  const sq = searchText.trim().toLowerCase();
+  const sqPlain = sq.replace(/^#/, "");
+  const searchPeople = sq
+    ? profiles.filter((p) => p.id !== me && !blocks.includes(p.id) && (p.name || "").toLowerCase().includes(sqPlain))
+    : [];
+  const searchPosts = sq
+    ? visiblePosts.filter((p) => (p.content || "").toLowerCase().includes(sq))
+    : [];
+
+  // @mention suggestions while typing a post
+  const mentionMatch = postText.match(/@([^\s@]*)$/);
+  const mentionSuggestions = mentionMatch
+    ? profiles
+        .filter((p) => p.id !== me && !blocks.includes(p.id) && (p.name || "").toLowerCase().includes(mentionMatch[1].toLowerCase()))
+        .slice(0, 5)
+    : [];
+  const pickMention = (person) => {
+    setPostText((t) => t.replace(/@([^\s@]*)$/, "@" + person.name + " "));
+    setMentionsDraft((prev) => [...prev.filter((m) => m.id !== person.id), { id: person.id, name: person.name }]);
+  };
+
+  const sharePost = async () => {
+    const t = shareTarget;
+    if (!t || !me) return;
+    const targetId = t.shared_post_id ? t.shared_post_id : t.id; // share the original post
+    setLoading(true);
+    try {
+      const { data, error } = await supabase
+        .from("posts")
+        .insert({ user_id: me, user_name: userName, content: shareCaption.trim(), shared_post_id: String(targetId), privacy: "public" })
+        .select()
+        .single();
+      if (error) throw error;
+      setPosts((previous) => [data, ...previous]);
+      setShareTarget(null);
+      setShareCaption("");
+      showMessage("Post তোমার প্রোফাইলে শেয়ার হয়েছে!", "success");
+    } catch (error) {
+      showMessage("Share করা যায়নি: " + error.message, "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const startEditPost = (post) => {
+    setMenuPostId(null);
+    setEditingPost({ id: post.id, text: post.content || "" });
+  };
+
+  const saveEditPost = async () => {
+    const e = editingPost;
+    if (!e) return;
+    const text = e.text.trim();
+    const orig = postById(e.id);
+    if (!text && !orig?.image_url && !orig?.video_url && !orig?.shared_post_id) {
+      showMessage("লেখা খালি রাখা যাবে না", "error");
+      return;
+    }
+    try {
+      const editedAt = new Date().toISOString();
+      const { error } = await supabase
+        .from("posts").update({ content: text, edited_at: editedAt }).eq("id", e.id).eq("user_id", me);
+      if (error) throw error;
+      setPosts((prev) => prev.map((x) => (x.id === e.id ? { ...x, content: text, edited_at: editedAt } : x)));
+      setEditingPost(null);
+    } catch (error) {
+      showMessage("Edit করা যায়নি: " + error.message, "error");
+    }
+  };
+
+  const changePostPrivacy = async (post) => {
+    setMenuPostId(null);
+    const next = PRIVACY_ORDER[(PRIVACY_ORDER.indexOf(post.privacy || "public") + 1) % PRIVACY_ORDER.length];
+    try {
+      const { error } = await supabase.from("posts").update({ privacy: next }).eq("id", post.id).eq("user_id", me);
+      if (error) throw error;
+      setPosts((prev) => prev.map((x) => (x.id === post.id ? { ...x, privacy: next } : x)));
+      showMessage("Privacy: " + PRIVACY[next].label, "success");
+    } catch (error) {
+      showMessage("Privacy বদলানো যায়নি: " + error.message, "error");
+    }
+  };
+
+  const toggleSave = async (post) => {
+    setMenuPostId(null);
+    const id = String(post.id);
+    const has = saved.includes(id);
+    setSaved((prev) => (has ? prev.filter((x) => x !== id) : [...prev, id]));
+    try {
+      const { error } = has
+        ? await supabase.from("saved_posts").delete().eq("user_id", me).eq("post_id", id)
+        : await supabase.from("saved_posts").insert({ user_id: me, post_id: id });
+      if (error) throw error;
+      showMessage(has ? "Saved থেকে সরানো হয়েছে" : "Post Save হয়েছে 🔖", "success");
+    } catch (error) {
+      showMessage("Save করা যায়নি: " + error.message, "error");
+      fetchExtras();
+    }
+  };
+
+  const blockUser = async (uid) => {
+    setMenuPostId(null);
+    try {
+      const { error } = await supabase.from("blocks").insert({ blocker_id: me, blocked_id: uid });
+      if (error) throw error;
+      setBlocks((prev) => [...prev, uid]);
+      if (viewUserId === uid) setViewUserId(null);
+      showMessage("ব্লক করা হয়েছে। তার পোস্ট আর দেখা যাবে না।", "success");
+    } catch (error) {
+      showMessage("Block করা যায়নি: " + error.message, "error");
+    }
+  };
+
+  const unblockUser = async (uid) => {
+    try {
+      const { error } = await supabase.from("blocks").delete().eq("blocker_id", me).eq("blocked_id", uid);
+      if (error) throw error;
+      setBlocks((prev) => prev.filter((x) => x !== uid));
+    } catch (error) {
+      showMessage("Unblock করা যায়নি: " + error.message, "error");
+    }
+  };
+
+  const submitReport = async (reason) => {
+    const t = reportTarget;
+    if (!t) return;
+    setReportTarget(null);
+    try {
+      const { error } = await supabase
+        .from("reports")
+        .insert({ reporter_id: me, target_type: t.type, target_id: String(t.id), reason });
+      if (error) throw error;
+      showMessage("Report পাঠানো হয়েছে। ধন্যবাদ!", "success");
+    } catch (error) {
+      showMessage("Report পাঠানো যায়নি: " + error.message, "error");
+    }
+  };
+
+  // FRIEND REQUESTS
+  const sendFriendReq = async (uid) => {
+    try {
+      const { data, error } = await supabase
+        .from("friend_requests")
+        .insert({ sender_id: me, receiver_id: uid, status: "pending" })
+        .select("id,sender_id,receiver_id,status")
+        .single();
+      if (error) throw error;
+      setFriendReqs((prev) => [...prev, data]);
+    } catch (error) {
+      showMessage("Request পাঠানো যায়নি: " + error.message, "error");
+    }
+  };
+
+  const acceptFriend = async (row) => {
+    try {
+      const { error } = await supabase.from("friend_requests").update({ status: "accepted" }).eq("id", row.id);
+      if (error) throw error;
+      setFriendReqs((prev) => prev.map((x) => (x.id === row.id ? { ...x, status: "accepted" } : x)));
+      showMessage("এখন তোমরা বন্ধু! 🎉", "success");
+    } catch (error) {
+      showMessage("Accept করা যায়নি: " + error.message, "error");
+    }
+  };
+
+  const removeFriendRow = async (row) => {
+    try {
+      const { error } = await supabase.from("friend_requests").delete().eq("id", row.id);
+      if (error) throw error;
+      setFriendReqs((prev) => prev.filter((x) => x.id !== row.id));
+    } catch (error) {
+      showMessage("সম্পন্ন করা যায়নি: " + error.message, "error");
+    }
+  };
+
+  // COMMENTS: likes, delete
+  const fetchCommentLikes = async (ids) => {
+    if (!ids.length) return;
+    const { data, error } = await supabase.from("comment_likes").select("comment_id,user_id").in("comment_id", ids);
+    if (error) { console.log("Comment likes error:", error.message); return; }
+    setCommentLikes((prev) => [
+      ...prev.filter((x) => !ids.includes(x.comment_id)),
+      ...(data || []).map((x) => ({ comment_id: String(x.comment_id), user_id: x.user_id })),
+    ]);
+  };
+
+  const toggleCommentLike = async (c) => {
+    const cid = String(c.id);
+    const has = commentLikes.some((x) => x.comment_id === cid && x.user_id === me);
+    setCommentLikes((prev) =>
+      has ? prev.filter((x) => !(x.comment_id === cid && x.user_id === me)) : [...prev, { comment_id: cid, user_id: me }]
+    );
+    try {
+      const { error } = has
+        ? await supabase.from("comment_likes").delete().eq("comment_id", cid).eq("user_id", me)
+        : await supabase.from("comment_likes").insert({ comment_id: cid, user_id: me });
+      if (error) throw error;
+    } catch (error) {
+      showMessage("Like দেওয়া যায়নি: " + error.message, "error");
+    }
+  };
+
+  const deleteComment = async (c) => {
+    try {
+      const { error } = await supabase.from("comments").delete().eq("id", c.id).eq("user_id", me);
+      if (error) throw error;
+      setComments((prev) => ({
+        ...prev,
+        [c.post_id]: (prev[c.post_id] || []).filter((x) => x.id !== c.id && String(x.parent_id) !== String(c.id)),
+      }));
+      setCommentCounts((prev) => ({ ...prev, [c.post_id]: Math.max(0, (prev[c.post_id] || 0) - 1) }));
+    } catch (error) {
+      showMessage("Comment মুছা যায়নি: " + error.message, "error");
     }
   };
 
@@ -1294,6 +1626,7 @@ export default function App() {
         .from("comments").select("*").eq("post_id", postId).order("created_at", { ascending: true });
       if (error) throw error;
       setComments((previous) => ({ ...previous, [postId]: data || [] }));
+      fetchCommentLikes((data || []).map((c) => String(c.id)));
     } catch (error) {
       showMessage("Comment load হয়নি: " + error.message, "error");
     }
@@ -1313,10 +1646,14 @@ export default function App() {
     try {
       const { error } = await supabase
         .from("comments")
-        .insert({ post_id: postId, user_id: me, user_name: userName, content });
+        .insert({
+          post_id: postId, user_id: me, user_name: userName, content,
+          parent_id: replyTo && replyTo.postId === postId ? String(replyTo.commentId) : null,
+        });
       if (error) throw error;
 
       setCommentInputs((previous) => ({ ...previous, [postId]: "" }));
+      setReplyTo(null);
       await loadComments(postId);
       setCommentCounts((previous) => ({ ...previous, [postId]: (previous[postId] || 0) + 1 }));
     } catch (error) {
@@ -1368,8 +1705,35 @@ export default function App() {
   const connectedAt = useRef(0);
 
   const updateCall = (c) => { callRef.current = c; setCall(c); };
-  const getLocalMedia = (kind) =>
-    navigator.mediaDevices.getUserMedia({ audio: true, video: kind === "video" ? { facingMode: "user" } : false });
+  const mediaErrorText = (e) => {
+    const n = e && e.name;
+    if (n === "NotAllowedError" || n === "SecurityError")
+      return "ব্রাউজারে Microphone/Camera Block করা আছে। ঠিকানার পাশের 🔒 চিহ্নে চেপে Allow করো, তারপর পেজ রিফ্রেশ দাও।";
+    if (n === "NotReadableError")
+      return "Mic/Camera অন্য কোনো অ্যাপ ব্যবহার করছে। সেটা বন্ধ করে আবার চেষ্টা করো।";
+    return "Camera/Mic চালু করা যায়নি: " + ((e && e.message) || "");
+  };
+
+  // tries camera+mic, then mic only, then nothing (listen/watch only) when devices are missing
+  const getLocalMedia = async (kind) => {
+    const md = navigator.mediaDevices;
+    try {
+      return await md.getUserMedia({ audio: true, video: kind === "video" ? { facingMode: "user" } : false });
+    } catch (e1) {
+      if (kind === "video") {
+        try {
+          const s = await md.getUserMedia({ audio: true, video: false });
+          showMessage("ক্যামেরা পাওয়া যায়নি, শুধু আওয়াজ চলবে");
+          return s;
+        } catch (e2) {}
+      }
+      if (e1 && ["NotFoundError", "OverconstrainedError", "NotReadableError"].includes(e1.name)) {
+        showMessage("মাইক/ক্যামেরা পাওয়া যায়নি। তুমি শুধু অন্য জনকে দেখতে/শুনতে পারবে।");
+        return null;
+      }
+      throw e1;
+    }
+  };
 
   const teardownCall = () => {
     clearTimeout(ringTimer.current);
@@ -1450,7 +1814,11 @@ export default function App() {
         finishCall(true);
       }
     };
-    stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+    if (stream) stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+    const hasA = !!stream && stream.getAudioTracks().length > 0;
+    const hasV = !!stream && stream.getVideoTracks().length > 0;
+    if (!hasA) pc.addTransceiver("audio", { direction: "recvonly" });
+    if (callRef.current?.kind === "video" && !hasV) pc.addTransceiver("video", { direction: "recvonly" });
     pcRef.current = pc;
   };
 
@@ -1520,7 +1888,7 @@ export default function App() {
       }, 45000);
     } catch (e) {
       teardownCall();
-      showMessage("Camera/Mic চালু করা যায়নি: " + e.message, "error");
+      showMessage(mediaErrorText(e), "error");
     }
   };
 
@@ -1540,7 +1908,7 @@ export default function App() {
     } catch (e) {
       teardownCall();
       sendInviteEvent(inv.from, "reject", { callId: inv.callId });
-      showMessage("Camera/Mic চালু করা যায়নি: " + e.message, "error");
+      showMessage(mediaErrorText(e), "error");
     }
   };
 
@@ -1854,6 +2222,56 @@ export default function App() {
     const likeTotal = likeCounts[post.id] || 0;
     const commentTotal = commentCounts[post.id] || 0;
     const posterName = profileMap[post.user_id]?.name || post.user_name || "ShakilHub User";
+    const priv = PRIVACY[post.privacy || "public"] || PRIVACY.public;
+    const isEditing = !!editingPost && editingPost.id === post.id;
+    const original = post.shared_post_id ? postById(post.shared_post_id) : null;
+    const origOk = !!original && canSee(original);
+    const isSaved = saved.includes(String(post.id));
+
+    const allComments = (comments[post.id] || []).filter((c) => !blocks.includes(c.user_id));
+    const topComments = allComments.filter((c) => !c.parent_id);
+    const repliesOf = (cid) => allComments.filter((c) => String(c.parent_id) === String(cid));
+
+    const renderComment = (comment, isReply) => {
+      const cid = String(comment.id);
+      const likeN = commentLikes.filter((x) => x.comment_id === cid).length;
+      const liked = commentLikes.some((x) => x.comment_id === cid && x.user_id === me);
+      const cName = profileMap[comment.user_id]?.name || comment.user_name;
+      return (
+        <View key={comment.id} style={[styles.commentRow, isReply && { marginLeft: 40 }]}>
+          <TouchableOpacity onPress={() => openProfile(comment.user_id)}>
+            <Avatar name={cName} size={isReply ? 26 : 32} uri={avatarOf(comment.user_id)} />
+          </TouchableOpacity>
+          <View style={styles.commentBubbleWrap}>
+            <View style={styles.commentItem}>
+              <Text style={styles.commentUser}>{cName}</Text>
+              <Text style={styles.commentContent}>{comment.content}</Text>
+              {likeN > 0 ? (
+                <View style={styles.commentLikeBadge}>
+                  <Text style={styles.commentLikeBadgeText}>👍 {likeN}</Text>
+                </View>
+              ) : null}
+            </View>
+            <View style={styles.commentActions}>
+              <Text style={styles.commentDate}>{formatDate(comment.created_at)}</Text>
+              <TouchableOpacity onPress={() => toggleCommentLike(comment)}>
+                <Text style={[styles.commentAct, liked && { color: BLUE }]}>Like</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setReplyTo({ postId: post.id, commentId: comment.parent_id || comment.id, name: cName })}
+              >
+                <Text style={styles.commentAct}>Reply</Text>
+              </TouchableOpacity>
+              {comment.user_id === me ? (
+                <TouchableOpacity onPress={() => deleteComment(comment)}>
+                  <Text style={[styles.commentAct, { color: "#E41E3F" }]}>Delete</Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
+          </View>
+        </View>
+      );
+    };
 
     return (
       <View key={post.id} style={styles.postCard}>
@@ -1864,34 +2282,119 @@ export default function App() {
 
           <View style={styles.postUserInfo}>
             <TouchableOpacity onPress={() => openProfile(post.user_id)}>
-              <Text style={styles.postUserName}>{posterName}</Text>
+              <Text style={styles.postUserName}>
+                {posterName}
+                {post.shared_post_id ? <Text style={styles.postSharedTag}> shared a post</Text> : null}
+              </Text>
             </TouchableOpacity>
             <View style={styles.postMetaRow}>
-              <Text style={styles.postTime}>{formatDate(post.created_at)} · </Text>
-              <Ionicons name="earth" size={12} color="#65676B" />
+              <Text style={styles.postTime}>
+                {formatDate(post.created_at)}
+                {post.edited_at ? " · Edited" : ""} ·{" "}
+              </Text>
+              <Ionicons name={priv.icon} size={12} color="#65676B" />
             </View>
           </View>
 
-          {mine ? (
-            <TouchableOpacity
-              style={styles.moreButton}
-              onPress={() => setMenuPostId(menuPostId === post.id ? null : post.id)}
-            >
-              <Ionicons name="ellipsis-horizontal" size={22} color="#65676B" />
-            </TouchableOpacity>
-          ) : null}
+          <TouchableOpacity
+            style={styles.moreButton}
+            onPress={() => setMenuPostId(menuPostId === post.id ? null : post.id)}
+          >
+            <Ionicons name="ellipsis-horizontal" size={22} color="#65676B" />
+          </TouchableOpacity>
         </View>
 
         {menuPostId === post.id ? (
-          <TouchableOpacity style={styles.menuRow} onPress={() => deletePost(post.id)}>
-            <Ionicons name="trash-outline" size={20} color="#E41E3F" />
-            <Text style={styles.menuRowText}>Delete post</Text>
-          </TouchableOpacity>
+          <View style={styles.postMenu}>
+            <TouchableOpacity style={styles.pmRow} onPress={() => toggleSave(post)}>
+              <Ionicons name={isSaved ? "bookmark" : "bookmark-outline"} size={20} color="#050505" />
+              <Text style={styles.pmText}>{isSaved ? "Unsave post" : "Save post"}</Text>
+            </TouchableOpacity>
+
+            {mine ? (
+              <>
+                <TouchableOpacity style={styles.pmRow} onPress={() => startEditPost(post)}>
+                  <Ionicons name="create-outline" size={20} color="#050505" />
+                  <Text style={styles.pmText}>Edit post</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.pmRow} onPress={() => changePostPrivacy(post)}>
+                  <Ionicons name={priv.icon} size={20} color="#050505" />
+                  <Text style={styles.pmText}>Who can see: {priv.label} (change)</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.pmRow} onPress={() => deletePost(post.id)}>
+                  <Ionicons name="trash-outline" size={20} color="#E41E3F" />
+                  <Text style={[styles.pmText, { color: "#E41E3F" }]}>Delete post</Text>
+                </TouchableOpacity>
+              </>
+            ) : (
+              <>
+                <TouchableOpacity
+                  style={styles.pmRow}
+                  onPress={() => { setMenuPostId(null); setReportTarget({ type: "post", id: post.id }); }}
+                >
+                  <Ionicons name="flag-outline" size={20} color="#050505" />
+                  <Text style={styles.pmText}>Report post</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.pmRow} onPress={() => blockUser(post.user_id)}>
+                  <Ionicons name="ban-outline" size={20} color="#E41E3F" />
+                  <Text style={[styles.pmText, { color: "#E41E3F" }]}>Block {posterName}</Text>
+                </TouchableOpacity>
+              </>
+            )}
+          </View>
         ) : null}
 
-        {post.content ? <Text style={styles.postContent}>{post.content}</Text> : null}
+        {isEditing ? (
+          <View style={styles.postEditBox}>
+            <TextInput
+              style={styles.postEditInput}
+              value={editingPost.text}
+              onChangeText={(v) => setEditingPost((e) => ({ ...e, text: v }))}
+              multiline
+              autoFocus
+            />
+            <View style={styles.postEditBtns}>
+              <TouchableOpacity style={styles.secondaryBtn} onPress={() => setEditingPost(null)}>
+                <Text style={styles.secondaryBtnText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.primaryBtn} onPress={saveEditPost}>
+                <Text style={styles.primaryBtnText}>Save</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : post.content ? (
+          renderRich(post.content, post.mentions, styles.postContent)
+        ) : null}
+
         {post.image_url ? <PostImage uri={post.image_url} /> : null}
         {post.video_url ? <PostVideo uri={post.video_url} style={styles.postVideo} autoSize /> : null}
+
+        {post.shared_post_id ? (
+          <View style={styles.embed}>
+            {origOk ? (
+              <>
+                <View style={styles.embedHead}>
+                  <TouchableOpacity onPress={() => openProfile(original.user_id)}>
+                    <Avatar
+                      name={profileMap[original.user_id]?.name || original.user_name}
+                      size={32}
+                      uri={avatarOf(original.user_id)}
+                    />
+                  </TouchableOpacity>
+                  <View style={{ marginLeft: 8 }}>
+                    <Text style={styles.postUserName}>{profileMap[original.user_id]?.name || original.user_name}</Text>
+                    <Text style={styles.postTime}>{formatDate(original.created_at)}</Text>
+                  </View>
+                </View>
+                {original.content ? renderRich(original.content, original.mentions, styles.embedText) : null}
+                {original.image_url ? <PostImage uri={original.image_url} /> : null}
+                {original.video_url ? <PostVideo uri={original.video_url} style={styles.postVideo} autoSize /> : null}
+              </>
+            ) : (
+              <Text style={styles.embedMissing}>এই Post টি আর পাওয়া যাচ্ছে না, অথবা তুমি এটা দেখতে পারবে না।</Text>
+            )}
+          </View>
+        ) : null}
 
         <View style={styles.fbActionBar}>
           <View style={styles.fbActionLeft}>
@@ -1929,7 +2432,7 @@ export default function App() {
               <Text style={styles.fbCount}>{commentTotal > 0 ? commentTotal : "Comment"}</Text>
             </TouchableOpacity>
 
-            <TouchableOpacity style={styles.fbAction} onPress={() => showMessage("Share feature শীঘ্রই আসছে!")}>
+            <TouchableOpacity style={styles.fbAction} onPress={() => { setShareCaption(""); setShareTarget(post); }}>
               <Ionicons name="arrow-redo-outline" size={22} color="#65676B" />
               <Text style={styles.fbCount}>Share</Text>
             </TouchableOpacity>
@@ -1954,31 +2457,35 @@ export default function App() {
 
         {expandedComments[post.id] ? (
           <View style={styles.commentsBox}>
-            {(comments[post.id] || []).map((comment) => (
-              <View key={comment.id} style={styles.commentRow}>
-                <Avatar name={comment.user_name} size={32} uri={avatarOf(comment.user_id)} />
-                <View style={styles.commentBubbleWrap}>
-                  <View style={styles.commentItem}>
-                    <Text style={styles.commentUser}>{comment.user_name}</Text>
-                    <Text style={styles.commentContent}>{comment.content}</Text>
-                  </View>
-                  <Text style={styles.commentDate}>{formatDate(comment.created_at)}</Text>
-                </View>
+            {topComments.map((c) => (
+              <View key={c.id}>
+                {renderComment(c, false)}
+                {repliesOf(c.id).map((r) => renderComment(r, true))}
               </View>
             ))}
 
-            {(comments[post.id] || []).length === 0 ? (
+            {topComments.length === 0 ? (
               <Text style={styles.noComments}>এখনো কোনো Comment নেই। প্রথম Comment টি তুমি করো!</Text>
+            ) : null}
+
+            {replyTo && replyTo.postId === post.id ? (
+              <View style={styles.replyBar}>
+                <Text style={styles.replyBarText}>Replying to {replyTo.name}</Text>
+                <TouchableOpacity onPress={() => setReplyTo(null)}>
+                  <Ionicons name="close" size={18} color="#65676B" />
+                </TouchableOpacity>
+              </View>
             ) : null}
 
             <View style={styles.commentInputRow}>
               <Avatar name={userName} size={32} uri={avatarOf(me)} />
               <TextInput
                 style={styles.commentInput}
-                placeholder="Write a comment..."
+                placeholder={replyTo && replyTo.postId === post.id ? "Write a reply..." : "Write a comment..."}
                 placeholderTextColor="#65676B"
                 value={commentInputs[post.id] || ""}
                 onChangeText={(value) => setCommentInputs((previous) => ({ ...previous, [post.id]: value }))}
+                onSubmitEditing={() => addComment(post.id)}
               />
               <TouchableOpacity
                 style={styles.commentSend}
@@ -1998,13 +2505,98 @@ export default function App() {
     );
   };
 
+  const renderFriendBtn = (uid) => {
+    const fs = friendStatus(uid);
+    if (fs.state === "none") {
+      return (
+        <TouchableOpacity style={styles.primaryBtn} onPress={() => sendFriendReq(uid)}>
+          <Text style={styles.primaryBtnText}>Add friend</Text>
+        </TouchableOpacity>
+      );
+    }
+    if (fs.state === "sent") {
+      return (
+        <TouchableOpacity style={styles.secondaryBtn} onPress={() => removeFriendRow(fs.row)}>
+          <Text style={styles.secondaryBtnText}>Cancel request</Text>
+        </TouchableOpacity>
+      );
+    }
+    if (fs.state === "received") {
+      return (
+        <TouchableOpacity style={styles.primaryBtn} onPress={() => acceptFriend(fs.row)}>
+          <Text style={styles.primaryBtnText}>Confirm</Text>
+        </TouchableOpacity>
+      );
+    }
+    return (
+      <TouchableOpacity
+        style={styles.secondaryBtn}
+        onPress={() => {
+          if (Platform.OS === "web" && typeof window !== "undefined" && !window.confirm("Unfriend?")) return;
+          removeFriendRow(fs.row);
+        }}
+      >
+        <Text style={styles.secondaryBtnText}>Friends ✓</Text>
+      </TouchableOpacity>
+    );
+  };
+
+  const renderMenuView = () => {
+    const savedPosts = saved.map((id) => postById(id)).filter((x) => x && canSee(x));
+    return (
+      <>
+        <TouchableOpacity style={styles.profileBack} onPress={() => setMenuView(null)}>
+          <Ionicons name="arrow-back" size={22} color={BLUE} />
+          <Text style={styles.profileBackText}>Back</Text>
+        </TouchableOpacity>
+
+        {menuView === "saved" ? (
+          <>
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>Saved posts</Text>
+            </View>
+            {savedPosts.length === 0 ? (
+              <View style={styles.emptyFeed}>
+                <Text style={styles.emptyText}>এখনো কোনো Post Save করা হয়নি। পোস্টের ⋯ মেনু থেকে "Save post" চাপো।</Text>
+              </View>
+            ) : (
+              savedPosts.map(renderPost)
+            )}
+          </>
+        ) : (
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>Blocked users</Text>
+            {blocks.length === 0 ? (
+              <Text style={styles.emptyText}>তুমি কাউকে ব্লক করোনি।</Text>
+            ) : (
+              blocks.map((id) => {
+                const u = profileMap[id] || { name: "ShakilHub User" };
+                return (
+                  <View key={id} style={styles.personRow}>
+                    <Avatar name={u.name} size={48} uri={u.avatar_url} />
+                    <View style={styles.personInfo}>
+                      <Text style={styles.personName}>{u.name}</Text>
+                    </View>
+                    <TouchableOpacity style={styles.followBtnOff} onPress={() => unblockUser(id)}>
+                      <Text style={styles.secondaryBtnText}>Unblock</Text>
+                    </TouchableOpacity>
+                  </View>
+                );
+              })
+            )}
+          </View>
+        )}
+      </>
+    );
+  };
+
   // ---------- PROFILE SCREEN ----------
   const renderProfile = () => {
     const uid = viewUserId || me;
     const isMe = uid === me;
     const p = profileMap[uid] || {};
     const pName = isMe ? userName : p.name || "ShakilHub User";
-    const list = posts.filter((x) => x.user_id === uid);
+    const list = visiblePosts.filter((x) => x.user_id === uid);
     const hasDetails = [...DETAIL_FIELDS, ...CONTACT_FIELDS].some((f) => p[f.key]);
     const followerIds = followersOf(uid);
     const followingIds = followingOf(uid);
@@ -2057,6 +2649,8 @@ export default function App() {
             <TouchableOpacity onPress={() => setFollowList(followList === "following" ? null : "following")}>
               <Text style={styles.followText}>{followingIds.length} following</Text>
             </TouchableOpacity>
+            <Text style={styles.followDot}>•</Text>
+            <Text style={styles.followText}>{friendCount(uid)} friends</Text>
           </View>
 
           {isMe ? (
@@ -2081,6 +2675,7 @@ export default function App() {
 
           {!isMe ? (
             <View style={[styles.personButtons, { alignSelf: "stretch", marginTop: 12 }]}>
+              {renderFriendBtn(uid)}
               <TouchableOpacity
                 style={iFollow(uid) ? styles.secondaryBtn : styles.primaryBtn}
                 onPress={() => toggleFollow(uid)}
@@ -2632,8 +3227,72 @@ export default function App() {
     );
   }
 
+  // ---------- REELS ----------
+  const renderReels = () => (
+    <View style={styles.reelsWrap} onLayout={(e) => setReelH(e.nativeEvent.layout.height)}>
+      {reelH > 0 ? (
+        videoPosts.length === 0 ? (
+          <View style={styles.reelEmpty}>
+            <Ionicons name="videocam-outline" size={48} color="#fff" />
+            <Text style={styles.reelEmptyText}>এখনো কোনো Reel নেই। Home থেকে ভিডিও পোস্ট করো!</Text>
+          </View>
+        ) : (
+          <ScrollView
+            pagingEnabled
+            snapToInterval={reelH}
+            decelerationRate="fast"
+            showsVerticalScrollIndicator={false}
+            scrollEventThrottle={50}
+            onScroll={(e) => setReelIdx(Math.round(e.nativeEvent.contentOffset.y / reelH))}
+          >
+            {videoPosts.map((p, i) => {
+              const name = profileMap[p.user_id]?.name || p.user_name || "ShakilHub User";
+              const my = REACTIONS.find((r) => r.key === likes[p.id]);
+              return (
+                <View key={p.id} style={{ height: reelH, width: "100%", backgroundColor: "#000" }}>
+                  <ReelVideo uri={p.video_url} active={i === reelIdx} />
+
+                  <View style={styles.reelBottom} pointerEvents="box-none">
+                    <TouchableOpacity style={styles.reelUser} onPress={() => openProfile(p.user_id)}>
+                      <Avatar name={name} size={36} uri={avatarOf(p.user_id)} />
+                      <Text style={styles.reelName}>{name}</Text>
+                    </TouchableOpacity>
+                    {p.user_id !== me ? (
+                      <TouchableOpacity
+                        style={[styles.reelFollow, iFollow(p.user_id) && { backgroundColor: "rgba(255,255,255,0.25)" }]}
+                        onPress={() => toggleFollow(p.user_id)}
+                      >
+                        <Text style={styles.reelFollowText}>{iFollow(p.user_id) ? "Following" : "Follow"}</Text>
+                      </TouchableOpacity>
+                    ) : null}
+                    {p.content ? <Text style={styles.reelCaption} numberOfLines={3}>{p.content}</Text> : null}
+                  </View>
+
+                  <View style={styles.reelSide} pointerEvents="box-none">
+                    <TouchableOpacity style={styles.reelBtn} onPress={() => toggleLike(p.id)}>
+                      <Text style={{ fontSize: 30 }}>{my ? my.emoji : "🤍"}</Text>
+                      <Text style={styles.reelBtnText}>{likeCounts[p.id] || 0}</Text>
+                    </TouchableOpacity>
+                    <View style={styles.reelBtn}>
+                      <Ionicons name="chatbubble" size={28} color="#fff" />
+                      <Text style={styles.reelBtnText}>{commentCounts[p.id] || 0}</Text>
+                    </View>
+                    <TouchableOpacity style={styles.reelBtn} onPress={() => { setShareCaption(""); setShareTarget(p); }}>
+                      <Ionicons name="arrow-redo" size={28} color="#fff" />
+                      <Text style={styles.reelBtnText}>Share</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              );
+            })}
+          </ScrollView>
+        )
+      ) : null}
+    </View>
+  );
+
   // ---------- MAIN APP ----------
-  const videoPosts = posts.filter((p) => !!p.video_url);
+  const videoPosts = visiblePosts.filter((p) => !!p.video_url);
 
   return (
     <View style={styles.app}>
@@ -2646,7 +3305,7 @@ export default function App() {
         </Text>
 
         <View style={styles.headerActions}>
-          <TouchableOpacity style={styles.headerIcon} onPress={() => showMessage("Search feature শীঘ্রই আসছে!")}>
+          <TouchableOpacity style={styles.headerIcon} onPress={() => openSearch("")}>
             <Ionicons name="search" size={20} color="#050505" />
           </TouchableOpacity>
 
@@ -2674,15 +3333,21 @@ export default function App() {
               style={[styles.tabItem, active && styles.tabItemActive]}
               onPress={() => {
                 setActiveTab(tab.key);
-                if (tab.key === "menu") setViewUserId(null);
+                if (tab.key === "menu") { setViewUserId(null); setMenuView(null); }
               }}
             >
               <Ionicons name={active ? tab.icon : tab.off} size={26} color={active ? BLUE : "#65676B"} />
+              {tab.key === "friends" && incomingReqs.length > 0 ? (
+                <View style={styles.tabBadge}>
+                  <Text style={styles.badgeText}>{incomingReqs.length > 9 ? "9+" : incomingReqs.length}</Text>
+                </View>
+              ) : null}
             </TouchableOpacity>
           );
         })}
       </View>
 
+      {activeTab === "video" ? renderReels() : (
       <ScrollView style={styles.feedScroll} contentContainerStyle={styles.feedContent}>
         {noticeBar}
 
@@ -2703,6 +3368,17 @@ export default function App() {
                   multiline
                 />
               </View>
+
+              {mentionSuggestions.length > 0 ? (
+                <View style={styles.mentionBox}>
+                  {mentionSuggestions.map((m) => (
+                    <TouchableOpacity key={m.id} style={styles.mentionRow} onPress={() => pickMention(m)}>
+                      <Avatar name={m.name} size={28} uri={m.avatar_url} />
+                      <Text style={styles.mentionText}>{m.name}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              ) : null}
 
               {selectedImage ? (
                 <View style={styles.previewBox}>
@@ -2733,6 +3409,14 @@ export default function App() {
                 <TouchableOpacity style={styles.composerAction} onPress={pickVideo}>
                   <Ionicons name="videocam" size={22} color="#F3425F" />
                   <Text style={styles.composerActionText}>Video</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.privacyChip}
+                  onPress={() => setPostPrivacy(PRIVACY_ORDER[(PRIVACY_ORDER.indexOf(postPrivacy) + 1) % PRIVACY_ORDER.length])}
+                >
+                  <Ionicons name={PRIVACY[postPrivacy].icon} size={16} color="#65676B" />
+                  <Text style={styles.privacyText}>{PRIVACY[postPrivacy].label}</Text>
                 </TouchableOpacity>
 
                 <TouchableOpacity style={styles.postButton} onPress={createPost} disabled={loading}>
@@ -2800,53 +3484,85 @@ export default function App() {
                 <ActivityIndicator size="large" color={BLUE} />
                 <Text style={styles.loadingText}>Loading Posts...</Text>
               </View>
-            ) : posts.length === 0 ? (
+            ) : visiblePosts.length === 0 ? (
               <View style={styles.emptyFeed}>
                 <Text style={styles.emptyEmoji}>🌎</Text>
                 <Text style={styles.emptyTitle}>Welcome to ShakilHub!</Text>
                 <Text style={styles.emptyText}>এখনো কোনো Post নেই। প্রথম Post টি তুমি করো!</Text>
               </View>
             ) : (
-              posts.map(renderPost)
+              visiblePosts.map(renderPost)
             )}
           </>
         ) : null}
 
         {/* FRIENDS */}
         {activeTab === "friends" ? (
-          <View style={styles.section}>
-            <Text style={styles.sectionTitle}>People you may know</Text>
+          <>
+            {incomingReqs.length > 0 ? (
+              <View style={styles.section}>
+                <Text style={styles.sectionTitle}>Friend requests ({incomingReqs.length})</Text>
+                {incomingReqs.map((r) => {
+                  const u = profileMap[r.sender_id] || { id: r.sender_id, name: "ShakilHub User" };
+                  return (
+                    <View key={r.id} style={styles.personRow}>
+                      <TouchableOpacity onPress={() => openProfile(u.id)}>
+                        <Avatar name={u.name} size={60} uri={u.avatar_url} online={isOnline(u.id)} />
+                      </TouchableOpacity>
+                      <View style={styles.personInfo}>
+                        <TouchableOpacity onPress={() => openProfile(u.id)}>
+                          <Text style={styles.personName}>{u.name}</Text>
+                        </TouchableOpacity>
+                        <View style={styles.personButtons}>
+                          <TouchableOpacity style={styles.primaryBtn} onPress={() => acceptFriend(r)}>
+                            <Text style={styles.primaryBtnText}>Confirm</Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity style={styles.secondaryBtn} onPress={() => removeFriendRow(r)}>
+                            <Text style={styles.secondaryBtnText}>Delete</Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
 
-            {otherPeople.length === 0 ? (
-              <Text style={styles.emptyText}>এখনো কেউ নেই। বন্ধুদের ShakilHub এ Sign Up করতে বলো।</Text>
-            ) : (
-              otherPeople.map((p) => (
-                <View key={p.id} style={styles.personRow}>
-                  <TouchableOpacity onPress={() => openProfile(p.id)}>
-                    <Avatar name={p.name} size={60} uri={p.avatar_url} online={isOnline(p.id)} />
-                  </TouchableOpacity>
-                  <View style={styles.personInfo}>
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>People you may know</Text>
+
+              {otherPeople.length === 0 ? (
+                <Text style={styles.emptyText}>এখনো কেউ নেই। বন্ধুদের ShakilHub এ Sign Up করতে বলো।</Text>
+              ) : (
+                otherPeople.map((p) => (
+                  <View key={p.id} style={styles.personRow}>
                     <TouchableOpacity onPress={() => openProfile(p.id)}>
-                      <Text style={styles.personName}>{p.name}</Text>
+                      <Avatar name={p.name} size={60} uri={p.avatar_url} online={isOnline(p.id)} />
                     </TouchableOpacity>
-                    <View style={styles.personButtons}>
-                      <TouchableOpacity style={styles.primaryBtn} onPress={() => openChat(p)}>
-                        <Text style={styles.primaryBtnText}>Message</Text>
+                    <View style={styles.personInfo}>
+                      <TouchableOpacity onPress={() => openProfile(p.id)}>
+                        <Text style={styles.personName}>{p.name}</Text>
                       </TouchableOpacity>
-                      <TouchableOpacity
-                        style={iFollow(p.id) ? styles.secondaryBtn : styles.primaryBtn}
-                        onPress={() => toggleFollow(p.id)}
-                      >
-                        <Text style={iFollow(p.id) ? styles.secondaryBtnText : styles.primaryBtnText}>
-                          {iFollow(p.id) ? "Following" : "Follow"}
-                        </Text>
-                      </TouchableOpacity>
+                      <View style={styles.personButtons}>
+                        {renderFriendBtn(p.id)}
+                        <TouchableOpacity
+                          style={iFollow(p.id) ? styles.secondaryBtn : styles.primaryBtn}
+                          onPress={() => toggleFollow(p.id)}
+                        >
+                          <Text style={iFollow(p.id) ? styles.secondaryBtnText : styles.primaryBtnText}>
+                            {iFollow(p.id) ? "Following" : "Follow"}
+                          </Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity style={styles.secondaryBtn} onPress={() => openChat(p)}>
+                          <Text style={styles.secondaryBtnText}>Message</Text>
+                        </TouchableOpacity>
+                      </View>
                     </View>
                   </View>
-                </View>
-              ))
-            )}
-          </View>
+                ))
+              )}
+            </View>
+          </>
         ) : null}
 
         {/* VIDEO */}
@@ -2900,9 +3616,9 @@ export default function App() {
         {/* MENU / PROFILE */}
         {activeTab === "menu" ? (
           <>
-            {renderProfile()}
+            {menuView ? renderMenuView() : renderProfile()}
 
-            {!viewUserId ? (
+            {!viewUserId && !menuView ? (
               <>
                 <View style={styles.settingsCard}>
                   <Text style={styles.settingsHeading}>Change name</Text>
@@ -2951,6 +3667,22 @@ export default function App() {
                 </View>
 
                 <View style={styles.menuList}>
+                  <TouchableOpacity style={styles.menuItem} onPress={() => setMenuView("saved")}>
+                    <View style={styles.menuItemIcon}>
+                      <Ionicons name="bookmark" size={20} color="#050505" />
+                    </View>
+                    <Text style={styles.menuItemText}>Saved posts</Text>
+                    <Text style={styles.menuCount}>{saved.length}</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity style={styles.menuItem} onPress={() => setMenuView("blocked")}>
+                    <View style={styles.menuItemIcon}>
+                      <Ionicons name="ban" size={20} color="#050505" />
+                    </View>
+                    <Text style={styles.menuItemText}>Blocked users</Text>
+                    <Text style={styles.menuCount}>{blocks.length}</Text>
+                  </TouchableOpacity>
+
                   <TouchableOpacity style={styles.menuItem} onPress={() => showMessage("Help & support শীঘ্রই আসছে!")}>
                     <View style={styles.menuItemIcon}>
                       <Ionicons name="help-circle" size={22} color="#050505" />
@@ -2973,8 +3705,126 @@ export default function App() {
 
         <View style={{ height: 30 }} />
       </ScrollView>
+      )}
 
       {callOverlay}
+
+      {/* SEARCH */}
+      {showSearch ? (
+        <View style={styles.srOverlay}>
+          <View style={styles.srHeader}>
+            <TouchableOpacity onPress={() => setShowSearch(false)}>
+              <Ionicons name="arrow-back" size={24} color={BLUE} />
+            </TouchableOpacity>
+            <TextInput
+              style={styles.srInput}
+              autoFocus
+              placeholder="Search people, posts, #hashtags"
+              placeholderTextColor="#65676B"
+              value={searchText}
+              onChangeText={setSearchText}
+            />
+            {searchText ? (
+              <TouchableOpacity onPress={() => setSearchText("")}>
+                <Ionicons name="close-circle" size={20} color="#8A8D91" />
+              </TouchableOpacity>
+            ) : null}
+          </View>
+
+          <View style={styles.srTabs}>
+            {["people", "posts"].map((t) => (
+              <TouchableOpacity
+                key={t}
+                style={[styles.srTab, searchTab === t && styles.srTabOn]}
+                onPress={() => setSearchTab(t)}
+              >
+                <Text style={[styles.srTabText, searchTab === t && { color: BLUE }]}>
+                  {t === "people" ? "People" : "Posts"}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+
+          <ScrollView contentContainerStyle={styles.feedContent} keyboardShouldPersistTaps="handled">
+            {!sq ? (
+              <Text style={[styles.emptyText, { padding: 24 }]}>নাম, পোস্টের লেখা বা #হ্যাশট্যাগ লিখে খোঁজো।</Text>
+            ) : searchTab === "people" ? (
+              searchPeople.length === 0 ? (
+                <Text style={[styles.emptyText, { padding: 24 }]}>কোনো মানুষ পাওয়া যায়নি।</Text>
+              ) : (
+                <View style={styles.section}>
+                  {searchPeople.map((pp) => (
+                    <View key={pp.id} style={styles.personRow}>
+                      <TouchableOpacity onPress={() => { setShowSearch(false); openProfile(pp.id); }}>
+                        <Avatar name={pp.name} size={52} uri={pp.avatar_url} online={isOnline(pp.id)} />
+                      </TouchableOpacity>
+                      <View style={styles.personInfo}>
+                        <TouchableOpacity onPress={() => { setShowSearch(false); openProfile(pp.id); }}>
+                          <Text style={styles.personName}>{pp.name}</Text>
+                        </TouchableOpacity>
+                        {pp.bio ? <Text style={styles.chatStatus} numberOfLines={1}>{pp.bio}</Text> : null}
+                      </View>
+                      <TouchableOpacity
+                        style={iFollow(pp.id) ? styles.followBtnOff : styles.followBtnOn}
+                        onPress={() => toggleFollow(pp.id)}
+                      >
+                        <Text style={iFollow(pp.id) ? styles.secondaryBtnText : styles.primaryBtnText}>
+                          {iFollow(pp.id) ? "Following" : "Follow"}
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  ))}
+                </View>
+              )
+            ) : searchPosts.length === 0 ? (
+              <Text style={[styles.emptyText, { padding: 24 }]}>কোনো Post পাওয়া যায়নি।</Text>
+            ) : (
+              searchPosts.map(renderPost)
+            )}
+          </ScrollView>
+        </View>
+      ) : null}
+
+      {/* SHARE POST */}
+      {shareTarget ? (
+        <View style={[styles.mmOverlay, { zIndex: 200 }]}>
+          <Pressable style={styles.mmBackdrop} onPress={() => setShareTarget(null)} />
+          <View style={[styles.mmCard, { padding: 14 }]}>
+            <Text style={styles.settingsHeading}>Share post</Text>
+            <TextInput
+              style={styles.settingsInput}
+              placeholder="কিছু লিখো (ঐচ্ছিক)..."
+              placeholderTextColor="#65676B"
+              value={shareCaption}
+              onChangeText={setShareCaption}
+              multiline
+            />
+            <View style={styles.postEditBtns}>
+              <TouchableOpacity style={styles.secondaryBtn} onPress={() => setShareTarget(null)}>
+                <Text style={styles.secondaryBtnText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.primaryBtn} onPress={sharePost} disabled={loading}>
+                {loading ? <ActivityIndicator color="#fff" size="small" /> : <Text style={styles.primaryBtnText}>Share now</Text>}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      ) : null}
+
+      {/* REPORT */}
+      {reportTarget ? (
+        <View style={[styles.mmOverlay, { zIndex: 200 }]}>
+          <Pressable style={styles.mmBackdrop} onPress={() => setReportTarget(null)} />
+          <View style={styles.mmCard}>
+            <Text style={[styles.settingsHeading, { paddingHorizontal: 18, paddingTop: 6 }]}>কেন Report করছো?</Text>
+            {REPORT_REASONS.map((r) => (
+              <TouchableOpacity key={r} style={styles.mmRow} onPress={() => submitReport(r)}>
+                <Text style={styles.mmRowText}>{r}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </View>
+      ) : null}
 
       {/* CREATE STORY */}
       {creating ? (
@@ -3361,10 +4211,10 @@ const styles = StyleSheet.create({
   personRow: { flexDirection: "row", alignItems: "center", paddingVertical: 10 },
   personInfo: { flex: 1, marginLeft: 12 },
   personName: { fontSize: 16, fontWeight: "bold", color: "#050505" },
-  personButtons: { flexDirection: "row", gap: 8, marginTop: 8 },
-  primaryBtn: { flex: 1, backgroundColor: BLUE, paddingVertical: 9, borderRadius: 7, alignItems: "center" },
+  personButtons: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8 },
+  primaryBtn: { flex: 1, minWidth: 92, backgroundColor: BLUE, paddingVertical: 9, borderRadius: 7, alignItems: "center" },
   primaryBtnText: { color: "#fff", fontWeight: "bold", fontSize: 14 },
-  secondaryBtn: { flex: 1, backgroundColor: "#E4E6EB", paddingVertical: 9, borderRadius: 7, alignItems: "center" },
+  secondaryBtn: { flex: 1, minWidth: 92, backgroundColor: "#E4E6EB", paddingVertical: 9, borderRadius: 7, alignItems: "center" },
   secondaryBtnText: { color: "#050505", fontWeight: "bold", fontSize: 14 },
 
   // NOTIFICATIONS
@@ -3438,6 +4288,38 @@ const styles = StyleSheet.create({
   bubble: { maxWidth: "78%", paddingVertical: 8, paddingHorizontal: 13, borderRadius: 18 },
   bubbleMine: { backgroundColor: BLUE, borderBottomRightRadius: 4 },
   bubbleTheirs: { backgroundColor: "#E4E6EB", borderBottomLeftRadius: 4 },
+  richLink: { color: BLUE, fontWeight: "600" },
+  postSharedTag: { fontWeight: "normal", color: "#65676B", fontSize: 14 },
+  postMenu: { marginHorizontal: 14, marginTop: 8, backgroundColor: "#F0F2F5", borderRadius: 10, overflow: "hidden" },
+  pmRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 12, paddingHorizontal: 14 },
+  pmText: { fontSize: 14, fontWeight: "600", color: "#050505" },
+  postEditBox: { paddingHorizontal: 14, paddingVertical: 10 },
+  postEditInput: { backgroundColor: "#F0F2F5", borderRadius: 10, padding: 12, fontSize: 16, color: "#050505", minHeight: 70, ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
+  postEditBtns: { flexDirection: "row", gap: 8, marginTop: 10, justifyContent: "flex-end" },
+  embed: { marginHorizontal: 14, marginTop: 6, marginBottom: 8, borderWidth: 1, borderColor: "#E4E6EB", borderRadius: 12, overflow: "hidden" },
+  embedHead: { flexDirection: "row", alignItems: "center", padding: 10 },
+  embedText: { color: "#050505", fontSize: 15, lineHeight: 21, paddingHorizontal: 12, paddingBottom: 10 },
+  embedMissing: { color: "#65676B", fontSize: 13, padding: 14, fontStyle: "italic" },
+  commentLikeBadge: { alignSelf: "flex-start", marginTop: 4, backgroundColor: "#fff", borderRadius: 10, paddingHorizontal: 6, paddingVertical: 1 },
+  commentLikeBadgeText: { fontSize: 12, color: "#65676B" },
+  commentActions: { flexDirection: "row", alignItems: "center", gap: 14, marginTop: 3, marginLeft: 12 },
+  commentAct: { fontSize: 12, fontWeight: "bold", color: "#65676B" },
+  replyBar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: "#F0F2F5", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginBottom: 6 },
+  replyBarText: { fontSize: 12, color: "#65676B" },
+  mentionBox: { backgroundColor: "#fff", borderWidth: 1, borderColor: "#E4E6EB", borderRadius: 10, marginTop: 6, overflow: "hidden" },
+  mentionRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, paddingHorizontal: 10 },
+  mentionText: { fontSize: 14, color: "#050505" },
+  privacyChip: { flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: "#E4E6EB", borderRadius: 14, paddingHorizontal: 10, paddingVertical: 6, marginRight: 8 },
+  privacyText: { fontSize: 12, fontWeight: "600", color: "#65676B" },
+  tabBadge: { position: "absolute", top: 4, right: "28%", minWidth: 17, height: 17, borderRadius: 9, backgroundColor: "#E41E3F", alignItems: "center", justifyContent: "center", paddingHorizontal: 3 },
+  menuCount: { fontSize: 14, color: "#65676B", fontWeight: "600" },
+  srOverlay: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "#F0F2F5", zIndex: 150 },
+  srHeader: { flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: "#fff", paddingHorizontal: 12, paddingVertical: 10 },
+  srInput: { flex: 1, backgroundColor: "#F0F2F5", borderRadius: 20, paddingHorizontal: 14, paddingVertical: 9, fontSize: 15, color: "#050505", ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
+  srTabs: { flexDirection: "row", backgroundColor: "#fff", borderBottomWidth: 1, borderBottomColor: "#E4E6EB" },
+  srTab: { flex: 1, alignItems: "center", paddingVertical: 12, borderBottomWidth: 3, borderBottomColor: "transparent" },
+  srTabOn: { borderBottomColor: BLUE },
+  srTabText: { fontWeight: "bold", color: "#65676B" },
   hdrCall: { padding: 8 },
   callOverlay: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "#111", zIndex: 300, alignItems: "center", justifyContent: "space-between", paddingVertical: 40 },
   callCenter: { flex: 1, alignItems: "center", justifyContent: "center", gap: 10 },
@@ -3448,6 +4330,18 @@ const styles = StyleSheet.create({
   callLocal: { position: "absolute", top: 20, right: 16, width: 110, height: 160, borderRadius: 14, overflow: "hidden", borderWidth: 2, borderColor: "#fff" },
   callBtns: { flexDirection: "row", gap: 22, alignItems: "center", justifyContent: "center", zIndex: 5 },
   callBtn: { width: 64, height: 64, borderRadius: 32, backgroundColor: "rgba(255,255,255,0.2)", alignItems: "center", justifyContent: "center" },
+  reelsWrap: { flex: 1, backgroundColor: "#000" },
+  reelEmpty: { flex: 1, alignItems: "center", justifyContent: "center", gap: 12, padding: 30 },
+  reelEmptyText: { color: "#fff", fontSize: 15, textAlign: "center" },
+  reelBottom: { position: "absolute", left: 14, right: 90, bottom: 24 },
+  reelUser: { flexDirection: "row", alignItems: "center", gap: 10 },
+  reelName: { color: "#fff", fontWeight: "bold", fontSize: 16 },
+  reelFollow: { alignSelf: "flex-start", marginTop: 10, backgroundColor: BLUE, paddingVertical: 6, paddingHorizontal: 16, borderRadius: 7 },
+  reelFollowText: { color: "#fff", fontWeight: "bold", fontSize: 13 },
+  reelCaption: { color: "#fff", fontSize: 14, marginTop: 10, lineHeight: 20 },
+  reelSide: { position: "absolute", right: 10, bottom: 40, alignItems: "center", gap: 18 },
+  reelBtn: { alignItems: "center", gap: 2 },
+  reelBtnText: { color: "#fff", fontSize: 12, fontWeight: "600" },
   moreMsg: { padding: 6, alignSelf: "center" },
   bubbleDeleted: { borderWidth: 1, borderColor: "#CED0D4", borderRadius: 18, paddingVertical: 8, paddingHorizontal: 13 },
   bubbleDeletedText: { color: "#65676B", fontSize: 14, fontStyle: "italic" },
