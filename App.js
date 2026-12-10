@@ -4,6 +4,7 @@ import {
   ActivityIndicator, Alert, Platform, Image, KeyboardAvoidingView, Pressable, Linking,
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
+import * as DocumentPicker from "expo-document-picker";
 import { useVideoPlayer, VideoView } from "expo-video";
 import {
   useAudioRecorder, useAudioPlayer, useAudioPlayerStatus,
@@ -34,6 +35,8 @@ const PRIVACY = {
 const PRIVACY_ORDER = ["public", "followers", "me"];
 const REPORT_REASONS = ["Spam", "Harassment / Bullying", "Nudity", "False information", "Violence", "Other"];
 const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const CHAT_EMOJIS = ["😀","😂","😍","🥰","😘","😎","🤔","😢","😭","😡","👍","👎","🙏","❤️","🔥","🎉","💯","😴","🤝","👏","😅","🤗","😇","🥳"];
+const STICKERS = ["😂","😍","🥳","😎","😭","😡","🤯","🥰","🙏","💪","🔥","🎉","❤️","👍","🤝","😴","🤣","😘","🤩","😱"];
 const MSG_REACTIONS = ["👍", "❤️", "😆", "😮", "😢", "😡"];
 const EDIT_WINDOW_MS = 5 * 60 * 1000; // messages can be edited for 5 minutes
 const STORY_BGS = ["#1877F2", "#8E44AD", "#E41E3F", "#F5A623", "#00A5A5", "#2E7D32", "#222B45"];
@@ -337,6 +340,10 @@ export default function App() {
   const [password, setPassword] = useState("");
   const [otpStep, setOtpStep] = useState(false);
   const [otpCode, setOtpCode] = useState("");
+  const [resetMode, setResetMode] = useState(false);
+  const [recovery, setRecovery] = useState(false);
+  const [recoveryPw, setRecoveryPw] = useState("");
+  const [recoveryPw2, setRecoveryPw2] = useState("");
 
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState("");
@@ -377,6 +384,36 @@ export default function App() {
   const [reactions, setReactions] = useState([]); // message reactions
   const [msgMenu, setMsgMenu] = useState(null);   // message whose menu is open
   const [editingMsg, setEditingMsg] = useState(null);
+  const [replyMsg, setReplyMsg] = useState(null);
+  const [forwardMsg, setForwardMsg] = useState(null);
+  const [chatSearch, setChatSearch] = useState(null); // null = closed
+  const [chatMenu, setChatMenu] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [panelTab, setPanelTab] = useState("emoji");
+  const [peerTyping, setPeerTyping] = useState(false);
+  const [prefs, setPrefs] = useState({}); // { peerId: { muted, cleared_at } }
+
+  // GROUP CHAT
+  const [groups, setGroups] = useState([]);
+  const [groupMembers, setGroupMembers] = useState([]);
+  const [groupMsgs, setGroupMsgs] = useState([]);
+  const [groupChat, setGroupChat] = useState(null); // open group id
+  const [showNewGroup, setShowNewGroup] = useState(false);
+  const [ngName, setNgName] = useState("");
+  const [ngSel, setNgSel] = useState({});
+  const [groupInput, setGroupInput] = useState("");
+  const [groupSending, setGroupSending] = useState(false);
+  const [showGroupInfo, setShowGroupInfo] = useState(false);
+  const groupScrollRef = useRef(null);
+  const [showDelete, setShowDelete] = useState(false);
+  const [delText, setDelText] = useState("");
+  const [dark, setDark] = useState(() => {
+    try { return Platform.OS === "web" && typeof localStorage !== "undefined" && localStorage.getItem("sh_dark") === "1"; }
+    catch (e) { return false; }
+  });
+  const typingRef = useRef(null);
+  const typingTimer = useRef(null);
+  const lastTypingSent = useRef(0);
 
   // SOCIAL EXTRAS
   const [showSearch, setShowSearch] = useState(false);
@@ -461,6 +498,65 @@ export default function App() {
 
   useEffect(() => { chatUserRef.current = chatUser; }, [chatUser]);
 
+  // while a chat is open: mark incoming messages as seen, and refresh every 15s as a safety net
+  useEffect(() => {
+    if (!me || !chatUser) return;
+    markRead(chatUser.id);
+  }, [chatUser?.id, allMessages.length]);
+  useEffect(() => {
+    if (!me || !chatUser) return;
+    const t = setInterval(() => { fetchMessages(); }, 15000);
+    return () => clearInterval(t);
+  }, [chatUser?.id, me]);
+
+  // TYPING INDICATOR
+  useEffect(() => {
+    if (!me || !chatUser) { setPeerTyping(false); return; }
+    const ch = supabase.channel("typing-" + [me, chatUser.id].sort().join("_"));
+    ch.on("broadcast", { event: "typing" }, ({ payload }) => {
+      if (payload && payload.from === chatUser.id) {
+        setPeerTyping(true);
+        clearTimeout(typingTimer.current);
+        typingTimer.current = setTimeout(() => setPeerTyping(false), 3000);
+      }
+    }).subscribe();
+    typingRef.current = ch;
+    return () => {
+      clearTimeout(typingTimer.current);
+      typingRef.current = null;
+      supabase.removeChannel(ch);
+    };
+  }, [me, chatUser?.id]);
+
+  const notifyTyping = (text) => {
+    const ch = typingRef.current;
+    if (!ch || !text) return;
+    const now = Date.now();
+    if (now - lastTypingSent.current > 1500) {
+      lastTypingSent.current = now;
+      ch.send({ type: "broadcast", event: "typing", payload: { from: me } });
+    }
+  };
+
+  // DARK MODE (web): inverts the page colours, keeps photos/videos and full-screen overlays natural
+  useEffect(() => {
+    if (Platform.OS !== "web" || typeof document === "undefined") return;
+    let st = document.getElementById("sh-dark-style");
+    if (!st) {
+      st = document.createElement("style");
+      st.id = "sh-dark-style";
+      st.textContent =
+        "html.sh-dark{background:#0a0a0a}" +
+        "html.sh-dark #root{filter:invert(1) hue-rotate(180deg)}" +
+        "html.sh-dark [style*=\"background-image\"],html.sh-dark video," +
+        "html.sh-dark [style*=\"z-index: 100\"],html.sh-dark [style*=\"z-index: 300\"],html.sh-dark [style*=\"z-index: 77\"]" +
+        "{filter:invert(1) hue-rotate(180deg)}";
+      document.head.appendChild(st);
+    }
+    document.documentElement.classList.toggle("sh-dark", dark);
+    try { localStorage.setItem("sh_dark", dark ? "1" : "0"); } catch (e) {}
+  }, [dark]);
+
   // ONLINE STATUS (green dot) + LAST SEEN
   useEffect(() => {
     if (!me) { setOnlineIds({}); return; }
@@ -516,6 +612,7 @@ export default function App() {
     };
     loadSession();
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, newSession) => {
+      if (_event === "PASSWORD_RECOVERY") setRecovery(true);
       if (mounted) setSession(newSession);
     });
     return () => { mounted = false; subscription.unsubscribe(); };
@@ -544,6 +641,7 @@ export default function App() {
     fetchFollows();
     fetchStories();
     fetchReactions();
+    fetchPrefs();
     fetchExtras();
 
     const channel = supabase
@@ -648,9 +746,19 @@ export default function App() {
       );
   }, [stories, me]);
 
+  const visibleMessages = useMemo(
+    () =>
+      allMessages.filter((m) => {
+        const peer = m.sender_id === me ? m.receiver_id : m.sender_id;
+        const c = prefs[peer]?.cleared_at;
+        return !c || new Date(m.created_at) > new Date(c);
+      }),
+    [allMessages, prefs, me]
+  );
+
   const conversations = useMemo(() => {
     const latest = {};
-    allMessages.forEach((m) => {
+    visibleMessages.forEach((m) => {
       const other = m.sender_id === me ? m.receiver_id : m.sender_id;
       if (!latest[other] || new Date(m.created_at) > new Date(latest[other].created_at)) {
         latest[other] = m;
@@ -661,26 +769,29 @@ export default function App() {
         id,
         last,
         user: profileMap[id] || { id, name: "ShakilHub User" },
-        unread: allMessages.filter((m) => m.sender_id === id && m.receiver_id === me && !m.read).length,
+        unread: visibleMessages.filter((m) => m.sender_id === id && m.receiver_id === me && !m.read).length,
       }))
       .sort((a, b) => new Date(b.last.created_at) - new Date(a.last.created_at));
-  }, [allMessages, profileMap, me]);
+  }, [visibleMessages, profileMap, me]);
 
   const unreadTotal = useMemo(
-    () => allMessages.filter((m) => m.receiver_id === me && !m.read).length,
-    [allMessages, me]
+    () => visibleMessages.filter((m) => m.receiver_id === me && !m.read && !prefs[m.sender_id]?.muted).length,
+    [visibleMessages, me, prefs]
   );
 
   const chatMessages = useMemo(() => {
     if (!chatUser) return [];
-    return allMessages
+    return visibleMessages
       .filter(
         (m) =>
           (m.sender_id === me && m.receiver_id === chatUser.id) ||
           (m.sender_id === chatUser.id && m.receiver_id === me)
       )
       .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-  }, [allMessages, chatUser, me]);
+  }, [visibleMessages, chatUser, me]);
+
+  const lastMineMsg = [...chatMessages].reverse().find((x) => x.sender_id === me && !x.deleted);
+  const lastMineId = lastMineMsg ? lastMineMsg.id : null;
 
   // ---------- DATA LOADERS ----------
   const fetchPosts = async () => {
@@ -727,7 +838,7 @@ export default function App() {
     // try with photo columns first; fall back if the SQL migration was not run yet
     let res = await supabase
       .from("profiles")
-      .select("id,name,avatar_url,cover_url,bio,lives_in,hometown,birthday,relationship,work,education,instagram,tiktok,youtube,linkedin,github,last_seen")
+      .select("id,name,avatar_url,cover_url,bio,lives_in,hometown,birthday,relationship,work,education,instagram,tiktok,youtube,linkedin,github,last_seen,verified")
       .order("name", { ascending: true });
     if (res.error) {
       res = await supabase.from("profiles").select("id,name").order("name", { ascending: true });
@@ -910,6 +1021,62 @@ export default function App() {
       showMessage("নতুন কোড পাঠানো হয়েছে।", "success");
     } catch (error) {
       showMessage(error.message, "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const sendResetLink = async () => {
+    const parsed = toLoginEmail(email);
+    if (!parsed || parsed.phone) {
+      showMessage("Password Reset শুধু Email দিয়ে খোলা অ্যাকাউন্টে কাজ করে।", "error");
+      return;
+    }
+    setLoading(true);
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(parsed.email, {
+        redirectTo: Platform.OS === "web" && typeof window !== "undefined" ? window.location.origin : undefined,
+      });
+      if (error) throw error;
+      showMessage("Reset লিংক পাঠানো হয়েছে। Inbox/Spam দেখো।", "success");
+    } catch (error) {
+      showMessage(error.message, "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const saveRecoveryPassword = async () => {
+    if (recoveryPw.length < 6) { showMessage("Password কমপক্ষে 6 অক্ষরের হতে হবে", "error"); return; }
+    if (recoveryPw !== recoveryPw2) { showMessage("দুটি Password মিলছে না", "error"); return; }
+    setLoading(true);
+    try {
+      const { error } = await supabase.auth.updateUser({ password: recoveryPw });
+      if (error) throw error;
+      setRecovery(false);
+      setRecoveryPw("");
+      setRecoveryPw2("");
+      showMessage("নতুন Password সেট হয়েছে!", "success");
+      if (Platform.OS === "web" && typeof window !== "undefined") window.history.replaceState({}, "", window.location.pathname);
+    } catch (error) {
+      showMessage(error.message, "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const deleteAccount = async () => {
+    if (delText.trim().toUpperCase() !== "DELETE") { showMessage("নিশ্চিত করতে DELETE লেখো", "error"); return; }
+    setLoading(true);
+    try {
+      const { error } = await supabase.rpc("delete_my_account");
+      if (error) throw error;
+      setShowDelete(false);
+      setDelText("");
+      await supabase.auth.signOut();
+      showMessage("তোমার অ্যাকাউন্ট মুছে ফেলা হয়েছে।", "success");
+    } catch (error) {
+      showMessage("Account মুছা যায়নি: " + error.message, "error");
     } finally {
       setLoading(false);
     }
@@ -1678,10 +1845,12 @@ export default function App() {
       previous.map((m) => (m.sender_id === otherId && m.receiver_id === me ? { ...m, read: true } : m))
     );
     supabase.from("messages").update({ read: true })
-      .eq("sender_id", otherId).eq("receiver_id", me).eq("read", false).then(() => {});
+      .eq("sender_id", otherId).eq("receiver_id", me).eq("read", false)
+      .then(({ error }) => { if (error) console.log("markRead error:", error.message); });
   };
 
   const openChat = (user) => {
+    setGroupChat(null);
     setChatUser(user);
     setShowMessenger(true);
     markRead(user.id);
@@ -1980,6 +2149,114 @@ export default function App() {
       />
     ) : null;
 
+  // ---------- GROUP CHAT ----------
+  const fetchGroups = async () => {
+    const [g, m, msgs] = await Promise.all([
+      supabase.from("groups").select("id,name,created_by,created_at"),
+      supabase.from("group_members").select("group_id,user_id,role"),
+      supabase.from("group_messages").select("*").order("created_at", { ascending: true }).limit(1000),
+    ]);
+    if (!g.error) setGroups(g.data || []);
+    if (!m.error) setGroupMembers(m.data || []);
+    if (!msgs.error) setGroupMsgs(msgs.data || []);
+  };
+
+  useEffect(() => {
+    if (!me) { setGroups([]); setGroupMembers([]); setGroupMsgs([]); setGroupChat(null); return; }
+    fetchGroups();
+    const ch = supabase
+      .channel("groups-" + me)
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "group_messages" }, (payload) => {
+        const m = payload.new;
+        setGroupMsgs((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "group_members" }, () => { fetchGroups(); })
+      .subscribe();
+    return () => { supabase.removeChannel(ch); };
+  }, [me]);
+
+  const createGroup = async () => {
+    const name = ngName.trim();
+    const ids = Object.keys(ngSel).filter((k) => ngSel[k]);
+    if (!name) { showMessage("গ্রুপের নাম লেখো", "error"); return; }
+    if (ids.length < 1) { showMessage("কমপক্ষে একজন সদস্য বেছে নাও", "error"); return; }
+    setLoading(true);
+    try {
+      const { data, error } = await supabase.rpc("create_group", { p_name: name, p_members: ids });
+      if (error) throw error;
+      await fetchGroups();
+      setShowNewGroup(false);
+      setNgName("");
+      setNgSel({});
+      setGroupChat(data);
+    } catch (error) {
+      showMessage("গ্রুপ বানানো যায়নি: " + error.message, "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const sendGroupMsg = async (payload) => {
+    if (!groupChat) return;
+    const { data, error } = await supabase
+      .from("group_messages")
+      .insert({ group_id: groupChat, sender_id: me, content: "", ...payload })
+      .select()
+      .single();
+    if (error) throw error;
+    setGroupMsgs((prev) => (prev.some((x) => x.id === data.id) ? prev : [...prev, data]));
+  };
+
+  const sendGroupText = async () => {
+    const text = groupInput.trim();
+    if (!text) return;
+    setGroupInput("");
+    try { await sendGroupMsg({ content: text }); }
+    catch (error) { setGroupInput(text); showMessage("পাঠানো যায়নি: " + error.message, "error"); }
+  };
+
+  const sendGroupLike = async () => {
+    try { await sendGroupMsg({ content: "👍", media_type: "sticker" }); }
+    catch (error) { showMessage("পাঠানো যায়নি: " + error.message, "error"); }
+  };
+
+  const sendGroupMedia = async () => {
+    try {
+      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) { showMessage("Gallery permission দিতে হবে", "error"); return; }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ["images", "videos"], allowsEditing: false, quality: 0.8, videoMaxDuration: 60,
+      });
+      if (result.canceled || !result.assets?.length) return;
+      const a = result.assets[0];
+      if (a.fileSize && a.fileSize > MAX_VIDEO_MB * 1024 * 1024) {
+        showMessage("ফাইল " + MAX_VIDEO_MB + "MB এর বেশি হতে পারবে না", "error");
+        return;
+      }
+      setGroupSending(true);
+      const type = a.type === "video" ? "video" : "image";
+      const url = await uploadMedia(a, type);
+      await sendGroupMsg({ media_url: url, media_type: type });
+    } catch (error) {
+      showMessage("পাঠানো যায়নি: " + error.message, "error");
+    } finally {
+      setGroupSending(false);
+    }
+  };
+
+  const leaveGroup = async () => {
+    const gid = groupChat;
+    try {
+      const { error } = await supabase.from("group_members").delete().eq("group_id", gid).eq("user_id", me);
+      if (error) throw error;
+      setShowGroupInfo(false);
+      setGroupChat(null);
+      fetchGroups();
+    } catch (error) {
+      showMessage("গ্রুপ ছাড়া যায়নি: " + error.message, "error");
+    }
+  };
+
   // ---------- MESSAGE ACTIONS (react / edit within 5 min / unsend) ----------
   const canEdit = (m) =>
     !!m && m.sender_id === me && !m.deleted && !m.media_type && !!m.content &&
@@ -2063,14 +2340,113 @@ export default function App() {
     }
   };
 
+  const previewOf = (m) =>
+    !m ? "" :
+    m.deleted ? "Message unsent" :
+    m.media_type === "image" ? "📷 Photo" :
+    m.media_type === "video" ? "🎥 Video" :
+    m.media_type === "audio" ? "🎤 Voice message" :
+    m.media_type === "location" ? "📍 Location" :
+    m.media_type === "file" ? "📎 " + m.content :
+    m.content;
+
+  const fetchPrefs = async () => {
+    const { data, error } = await supabase.from("chat_prefs").select("peer_id,muted,cleared_at");
+    if (error) { console.log("Prefs load error:", error.message); return; }
+    const map = {};
+    (data || []).forEach((r) => { map[r.peer_id] = r; });
+    setPrefs(map);
+  };
+
+  const savePref = async (peerId, patch) => {
+    const next = { ...(prefs[peerId] || {}), ...patch };
+    setPrefs((prev) => ({ ...prev, [peerId]: { peer_id: peerId, ...next } }));
+    const { error } = await supabase
+      .from("chat_prefs")
+      .upsert(
+        { user_id: me, peer_id: peerId, muted: !!next.muted, cleared_at: next.cleared_at || null },
+        { onConflict: "user_id,peer_id" }
+      );
+    if (error) showMessage("Save হয়নি: " + error.message, "error");
+  };
+
+  const sendSticker = async (emoji) => {
+    setShowEmoji(false);
+    try { await insertMessage({ content: emoji, media_type: "sticker" }); }
+    catch (e) { showMessage("Sticker পাঠানো যায়নি: " + e.message, "error"); }
+  };
+
+  const sendLocation = () => {
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      showMessage("Location পাওয়া যায়নি", "error");
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          await insertMessage({
+            content: pos.coords.latitude.toFixed(6) + "," + pos.coords.longitude.toFixed(6),
+            media_type: "location",
+          });
+          setShowEmoji(false);
+        } catch (e) { showMessage("Location পাঠানো যায়নি: " + e.message, "error"); }
+      },
+      (err) => showMessage("Location এর অনুমতি দাও: " + err.message, "error"),
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  };
+
+  const sendFile = async () => {
+    try {
+      const res = await DocumentPicker.getDocumentAsync({ copyToCacheDirectory: true });
+      if (res.canceled || !res.assets?.length) return;
+      const a = res.assets[0];
+      if (a.size && a.size > 25 * 1024 * 1024) { showMessage("ফাইল ২৫MB এর বেশি হতে পারবে না", "error"); return; }
+      setSendingMedia(true);
+      const url = await uploadMedia({ uri: a.uri, mimeType: a.mimeType || "application/octet-stream", fileName: a.name }, "file");
+      await insertMessage({ content: a.name || "file", media_url: url, media_type: "file" });
+      setShowEmoji(false);
+    } catch (e) {
+      showMessage("ফাইল পাঠানো যায়নি: " + e.message, "error");
+    } finally {
+      setSendingMedia(false);
+    }
+  };
+
+  const forwardTo = async (peer) => {
+    const m = forwardMsg;
+    if (!m) return;
+    setForwardMsg(null);
+    try {
+      const { data, error } = await supabase
+        .from("messages")
+        .insert({
+          sender_id: me, receiver_id: peer.id, read: false, forwarded: true,
+          content: m.content || "", media_url: m.media_url || null, media_type: m.media_type || null,
+        })
+        .select()
+        .single();
+      if (error) throw error;
+      addMessage(data);
+      showMessage("Forward করা হয়েছে → " + peer.name, "success");
+    } catch (e) {
+      showMessage("Forward হয়নি: " + e.message, "error");
+    }
+  };
+
   const insertMessage = async (payload) => {
     const { data, error } = await supabase
       .from("messages")
-      .insert({ sender_id: me, receiver_id: chatUser.id, read: false, content: "", ...payload })
+      .insert({
+        sender_id: me, receiver_id: chatUser.id, read: false, content: "",
+        ...(replyMsg ? { reply_to: replyMsg.id } : {}),
+        ...payload,
+      })
       .select()
       .single();
     if (error) throw error;
     addMessage(data);
+    setReplyMsg(null);
   };
 
   const sendMessage = async () => {
@@ -2284,6 +2660,7 @@ export default function App() {
             <TouchableOpacity onPress={() => openProfile(post.user_id)}>
               <Text style={styles.postUserName}>
                 {posterName}
+                {profileMap[post.user_id]?.verified ? <Text style={styles.verifiedMark}> ✔</Text> : null}
                 {post.shared_post_id ? <Text style={styles.postSharedTag}> shared a post</Text> : null}
               </Text>
             </TouchableOpacity>
@@ -2639,7 +3016,7 @@ export default function App() {
         </View>
 
         <View style={styles.profileInfo}>
-          <Text style={styles.profileName}>{pName}</Text>
+          <Text style={styles.profileName}>{pName}{p.verified ? <Text style={styles.verifiedMark}> ✔</Text> : null}</Text>
 
           <View style={styles.followRow}>
             <TouchableOpacity onPress={() => setFollowList(followList === "followers" ? null : "followers")}>
@@ -2832,6 +3209,31 @@ export default function App() {
     );
   }
 
+  // ---------- SET NEW PASSWORD (after reset link) ----------
+  if (session && recovery) {
+    return (
+      <View style={styles.authContainer}>
+        <ScrollView contentContainerStyle={styles.authScroll} keyboardShouldPersistTaps="handled">
+          <Text style={styles.authLogo}>
+            Shakil<Text style={styles.logoHub}>Hub</Text>
+          </Text>
+          <View style={[styles.authCard, { marginTop: 24 }]}>
+            <Text style={styles.authTitle}>নতুন Password দাও</Text>
+            <Text style={styles.authSubtitle}>তোমার অ্যাকাউন্টের জন্য নতুন Password বানাও</Text>
+            {notice ? (
+              <Text style={[styles.notice, noticeType === "error" ? styles.errorNotice : styles.successNotice]}>{notice}</Text>
+            ) : null}
+            <TextInput style={styles.input} placeholder="New password" value={recoveryPw} onChangeText={setRecoveryPw} secureTextEntry />
+            <TextInput style={styles.input} placeholder="Confirm new password" value={recoveryPw2} onChangeText={setRecoveryPw2} secureTextEntry />
+            <TouchableOpacity style={styles.loginButton} onPress={saveRecoveryPassword} disabled={loading}>
+              {loading ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Save Password</Text>}
+            </TouchableOpacity>
+          </View>
+        </ScrollView>
+      </View>
+    );
+  }
+
   // ---------- LOGIN SCREEN ----------
   if (!session) {
     return (
@@ -2843,7 +3245,32 @@ export default function App() {
           </Text>
           <Text style={styles.tagline}>Connect, Share & Grow 🌎</Text>
 
-          {otpStep ? (
+          {resetMode ? (
+            <View style={styles.authCard}>
+              <Text style={styles.authTitle}>Password Reset</Text>
+              <Text style={styles.authSubtitle}>তোমার Email দাও, Reset লিংক পাঠানো হবে</Text>
+              {notice ? (
+                <Text style={[styles.notice, noticeType === "error" ? styles.errorNotice : styles.successNotice]}>{notice}</Text>
+              ) : null}
+              <TextInput
+                style={styles.input}
+                placeholder="Email"
+                value={email}
+                onChangeText={setEmail}
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+              <TouchableOpacity style={styles.loginButton} onPress={sendResetLink} disabled={loading}>
+                {loading ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Send reset link</Text>}
+              </TouchableOpacity>
+              <TouchableOpacity style={{ alignItems: "center", marginTop: 14 }} onPress={() => { setResetMode(false); setNotice(""); }}>
+                <Text style={{ color: BLUE, fontWeight: "bold" }}>← Back to Login</Text>
+              </TouchableOpacity>
+              <Text style={{ color: "#8A8D91", fontSize: 12, textAlign: "center", marginTop: 12 }}>
+                মোবাইল নাম্বার দিয়ে খোলা অ্যাকাউন্টে Reset কাজ করে না।
+              </Text>
+            </View>
+          ) : otpStep ? (
             <View style={styles.authCard}>
               <Text style={styles.authTitle}>Verify your Email</Text>
               <Text style={styles.authSubtitle}>
@@ -2916,6 +3343,12 @@ export default function App() {
               )}
             </TouchableOpacity>
 
+            {mode === "login" ? (
+              <TouchableOpacity style={{ alignItems: "center", marginTop: 14 }} onPress={() => { setNotice(""); setResetMode(true); }}>
+                <Text style={{ color: BLUE, fontWeight: "bold" }}>Forgot password?</Text>
+              </TouchableOpacity>
+            ) : null}
+
             <TouchableOpacity
               style={styles.switchButton}
               onPress={() => { setNotice(""); setMode(mode === "login" ? "signup" : "login"); }}
@@ -2933,6 +3366,137 @@ export default function App() {
     );
   }
 
+  // ---------- GROUP CHAT ROOM ----------
+  if (showMessenger && groupChat) {
+    const g = groups.find((x) => x.id === groupChat);
+    const gMsgs = groupMsgs.filter((m) => m.group_id === groupChat);
+    const gMembers = groupMembers.filter((m) => m.group_id === groupChat);
+
+    return (
+      <KeyboardAvoidingView style={styles.app} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+        <StatusBar barStyle="dark-content" />
+        <View style={styles.messengerWrap}>
+          <View style={styles.chatHeader}>
+            <TouchableOpacity style={styles.backButton} onPress={() => { setGroupChat(null); setShowGroupInfo(false); }}>
+              <Ionicons name="arrow-back" size={24} color={BLUE} />
+            </TouchableOpacity>
+            <View style={styles.grpIcon}>
+              <Ionicons name="people" size={22} color="#fff" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.chatTitle} numberOfLines={1}>{g ? g.name : "Group"}</Text>
+              <Text style={styles.chatStatus}>{gMembers.length} members</Text>
+            </View>
+            <TouchableOpacity style={styles.hdrCall} onPress={() => setShowGroupInfo(true)}>
+              <Ionicons name="information-circle" size={26} color={BLUE} />
+            </TouchableOpacity>
+          </View>
+
+          {noticeBar}
+
+          <ScrollView
+            ref={groupScrollRef}
+            style={styles.chatScroll}
+            contentContainerStyle={styles.chatContent}
+            onContentSizeChange={() => groupScrollRef.current?.scrollToEnd({ animated: false })}
+          >
+            {gMsgs.length === 0 ? (
+              <View style={styles.chatEmpty}>
+                <View style={styles.grpIconBig}>
+                  <Ionicons name="people" size={32} color="#fff" />
+                </View>
+                <Text style={styles.chatEmptyName}>{g ? g.name : "Group"}</Text>
+                <Text style={styles.emptyText}>গ্রুপে প্রথম মেসেজটি তুমি পাঠাও।</Text>
+              </View>
+            ) : null}
+
+            {gMsgs.map((m) => {
+              const mine = m.sender_id === me;
+              const who = profileMap[m.sender_id];
+              const sticker = m.media_type === "sticker";
+              return (
+                <View key={m.id} style={[styles.bubbleRow, mine && styles.bubbleRowMine]}>
+                  {!mine ? (
+                    <View style={{ marginRight: 6, alignSelf: "flex-end" }}>
+                      <Avatar name={who?.name} size={28} uri={who?.avatar_url} />
+                    </View>
+                  ) : null}
+                  <View style={[styles.bubble, mine ? styles.bubbleMine : styles.bubbleTheirs, sticker && { backgroundColor: "transparent" }]}>
+                    {!mine ? <Text style={styles.grpName}>{who?.name || "ShakilHub User"}</Text> : null}
+                    {m.media_type === "image" ? (
+                      <Image source={{ uri: m.media_url }} style={styles.chatImage} resizeMode="cover" />
+                    ) : null}
+                    {m.media_type === "video" ? <PostVideo uri={m.media_url} style={styles.chatVideo} /> : null}
+                    {sticker ? (
+                      <Text style={{ fontSize: 56 }}>{m.content}</Text>
+                    ) : m.content ? (
+                      <Text style={[styles.bubbleText, mine && styles.bubbleTextMine]}>{m.content}</Text>
+                    ) : null}
+                    <Text style={[styles.bubbleTime, mine && !sticker && styles.bubbleTimeMine]}>{formatClock(m.created_at)}</Text>
+                  </View>
+                </View>
+              );
+            })}
+          </ScrollView>
+
+          <View style={styles.chatInputBar}>
+            <TouchableOpacity style={styles.sendButton} onPress={sendGroupMedia} disabled={groupSending}>
+              <Ionicons name="image" size={25} color={BLUE} />
+            </TouchableOpacity>
+            <View style={styles.chatInputWrap}>
+              <TextInput
+                style={styles.chatInputInner}
+                placeholder="Aa"
+                placeholderTextColor="#65676B"
+                value={groupInput}
+                onChangeText={setGroupInput}
+                onSubmitEditing={sendGroupText}
+                returnKeyType="send"
+              />
+            </View>
+            {groupSending ? (
+              <ActivityIndicator color={BLUE} style={{ padding: 6 }} />
+            ) : (
+              <TouchableOpacity style={styles.sendButton} onPress={groupInput.trim() ? sendGroupText : sendGroupLike}>
+                <Ionicons name={groupInput.trim() ? "send" : "thumbs-up"} size={groupInput.trim() ? 24 : 26} color={BLUE} />
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+
+        {callOverlay}
+
+        {showGroupInfo ? (
+          <View style={styles.mmOverlay}>
+            <Pressable style={styles.mmBackdrop} onPress={() => setShowGroupInfo(false)} />
+            <View style={[styles.mmCard, { maxHeight: "75%", padding: 14 }]}>
+              <Text style={styles.sectionTitle}>{g ? g.name : "Group"}</Text>
+              <Text style={styles.chatStatus}>{gMembers.length} members</Text>
+              <ScrollView style={{ marginTop: 8 }}>
+                {gMembers.map((mem) => {
+                  const u = profileMap[mem.user_id] || { name: "ShakilHub User" };
+                  return (
+                    <View key={mem.user_id} style={styles.personRow}>
+                      <Avatar name={u.name} size={42} uri={u.avatar_url} online={isOnline(mem.user_id)} />
+                      <View style={styles.personInfo}>
+                        <Text style={styles.personName}>{mem.user_id === me ? "You" : u.name}</Text>
+                      </View>
+                      {mem.role === "admin" ? <Text style={styles.mmHint}>Admin</Text> : null}
+                    </View>
+                  );
+                })}
+              </ScrollView>
+              <TouchableOpacity style={styles.mmRow} onPress={leaveGroup}>
+                <Ionicons name="exit-outline" size={22} color="#E41E3F" />
+                <Text style={[styles.mmRowText, { color: "#E41E3F" }]}>Leave group</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : null}
+      </KeyboardAvoidingView>
+    );
+  }
+
   // ---------- MESSENGER: CHAT ROOM ----------
   if (showMessenger && chatUser) {
     return (
@@ -2945,7 +3509,7 @@ export default function App() {
             </TouchableOpacity>
             <Avatar name={chatUser.name} size={40} uri={avatarOf(chatUser.id)} online={isOnline(chatUser.id)} />
             <View style={{ flex: 1 }}>
-              <Text style={styles.chatTitle} numberOfLines={1}>{chatUser.name}</Text>
+              <Text style={styles.chatTitle} numberOfLines={1}>{chatUser.name}{profileMap[chatUser.id]?.verified ? <Text style={styles.verifiedMark}> ✔</Text> : null}</Text>
               {activeText(chatUser.id) ? (
                 <Text style={[styles.chatStatus, isOnline(chatUser.id) && styles.chatStatusOn]}>
                   {activeText(chatUser.id)}
@@ -2958,7 +3522,27 @@ export default function App() {
             <TouchableOpacity style={styles.hdrCall} onPress={() => startCall("video")}>
               <Ionicons name="videocam" size={25} color={BLUE} />
             </TouchableOpacity>
+            <TouchableOpacity style={styles.hdrCall} onPress={() => { setConfirmClear(false); setChatMenu(true); }}>
+              <Ionicons name="ellipsis-vertical" size={22} color={BLUE} />
+            </TouchableOpacity>
           </View>
+
+          {chatSearch !== null ? (
+            <View style={styles.chatSearchBar}>
+              <Ionicons name="search" size={18} color="#65676B" />
+              <TextInput
+                style={styles.chatSearchInput}
+                placeholder="Search in conversation"
+                placeholderTextColor="#65676B"
+                value={chatSearch}
+                onChangeText={setChatSearch}
+                autoFocus
+              />
+              <TouchableOpacity onPress={() => setChatSearch(null)}>
+                <Ionicons name="close" size={20} color="#65676B" />
+              </TouchableOpacity>
+            </View>
+          ) : null}
 
           {noticeBar}
 
@@ -2976,10 +3560,15 @@ export default function App() {
               </View>
             ) : null}
 
-            {chatMessages.map((m) => {
+            {(chatSearch
+              ? chatMessages.filter((x) => !x.deleted && (x.content || "").toLowerCase().includes(chatSearch.toLowerCase()))
+              : chatMessages
+            ).map((m) => {
               const mine = m.sender_id === me;
               const rs = reactions.filter((r) => r.message_id === m.id);
               const uniq = Array.from(new Set(rs.map((r) => r.emoji)));
+              const orig = m.reply_to ? allMessages.find((x) => String(x.id) === String(m.reply_to)) : null;
+              const isSticker = m.media_type === "sticker";
 
               if (m.deleted) {
                 return (
@@ -3000,41 +3589,80 @@ export default function App() {
               );
 
               return (
-                <View
-                  key={m.id}
-                  style={[styles.bubbleRow, mine && styles.bubbleRowMine, rs.length > 0 && { marginBottom: 16 }]}
-                >
-                  {mine ? moreBtn : null}
-                  <Pressable
-                    onLongPress={() => setMsgMenu(m)}
-                    delayLongPress={300}
-                    style={[styles.bubble, mine ? styles.bubbleMine : styles.bubbleTheirs]}
-                  >
-                    {m.media_type === "image" ? (
-                      <Image source={{ uri: m.media_url }} style={styles.chatImage} resizeMode="cover" />
-                    ) : null}
-                    {m.media_type === "video" ? <PostVideo uri={m.media_url} style={styles.chatVideo} /> : null}
-                    {m.media_type === "audio" ? <VoiceBubble uri={m.media_url} mine={mine} /> : null}
-                    {m.content ? (
-                      <Text style={[styles.bubbleText, mine && styles.bubbleTextMine]}>{m.content}</Text>
-                    ) : null}
-                    <Text style={[styles.bubbleTime, mine && styles.bubbleTimeMine]}>
-                      {formatClock(m.created_at)}
-                      {m.edited_at ? " · Edited" : ""}
-                    </Text>
-                    {rs.length > 0 ? (
-                      <View style={[styles.reactBadge, mine ? { left: -8 } : { right: -8 }]}>
-                        <Text style={styles.reactBadgeText}>
-                          {uniq.join("")}
-                          {rs.length > 1 ? " " + rs.length : ""}
-                        </Text>
-                      </View>
-                    ) : null}
-                  </Pressable>
-                  {!mine ? moreBtn : null}
+                <View key={m.id}>
+                  <View style={[styles.bubbleRow, mine && styles.bubbleRowMine, rs.length > 0 && { marginBottom: 16 }]}>
+                    {mine ? moreBtn : null}
+                    <Pressable
+                      onLongPress={() => setMsgMenu(m)}
+                      delayLongPress={300}
+                      style={[styles.bubble, mine ? styles.bubbleMine : styles.bubbleTheirs, isSticker && styles.bubbleSticker]}
+                    >
+                      {m.forwarded ? (
+                        <Text style={[styles.fwdText, mine && { color: "#D6E6FF" }]}>↪ Forwarded</Text>
+                      ) : null}
+                      {m.reply_to ? (
+                        <View style={[styles.quoteBox, mine && styles.quoteBoxMine]}>
+                          <Text style={[styles.quoteName, mine && { color: "#D6E6FF" }]}>
+                            {orig ? (orig.sender_id === me ? "You" : chatUser.name) : "Message"}
+                          </Text>
+                          <Text style={[styles.quoteText, mine && { color: "#fff" }]} numberOfLines={2}>
+                            {orig ? previewOf(orig) : "Original message"}
+                          </Text>
+                        </View>
+                      ) : null}
+
+                      {m.media_type === "image" ? (
+                        <Image source={{ uri: m.media_url }} style={styles.chatImage} resizeMode="cover" />
+                      ) : null}
+                      {m.media_type === "video" ? <PostVideo uri={m.media_url} style={styles.chatVideo} /> : null}
+                      {m.media_type === "audio" ? <VoiceBubble uri={m.media_url} mine={mine} /> : null}
+                      {isSticker ? <Text style={styles.stickerText}>{m.content}</Text> : null}
+                      {m.media_type === "location" ? (
+                        <TouchableOpacity onPress={() => Linking.openURL("https://www.google.com/maps?q=" + m.content)}>
+                          <Text style={[styles.bubbleText, mine && styles.bubbleTextMine]}>📍 Shared location</Text>
+                          <Text style={[styles.fileSub, mine && { color: "#D6E6FF" }]}>Tap to open map</Text>
+                        </TouchableOpacity>
+                      ) : null}
+                      {m.media_type === "file" ? (
+                        <TouchableOpacity style={styles.fileCard} onPress={() => Linking.openURL(m.media_url)}>
+                          <Ionicons name="document" size={26} color={mine ? "#fff" : BLUE} />
+                          <View style={{ flex: 1 }}>
+                            <Text style={[styles.bubbleText, mine && styles.bubbleTextMine]} numberOfLines={2}>{m.content}</Text>
+                            <Text style={[styles.fileSub, mine && { color: "#D6E6FF" }]}>Tap to open</Text>
+                          </View>
+                        </TouchableOpacity>
+                      ) : null}
+                      {m.content && !["sticker", "location", "file"].includes(m.media_type) ? (
+                        <Text style={[styles.bubbleText, mine && styles.bubbleTextMine]}>{m.content}</Text>
+                      ) : null}
+
+                      <Text style={[styles.bubbleTime, mine && styles.bubbleTimeMine]}>
+                        {formatClock(m.created_at)}
+                        {m.edited_at ? " · Edited" : ""}
+                      </Text>
+                      {rs.length > 0 ? (
+                        <View style={[styles.reactBadge, mine ? { left: -8 } : { right: -8 }]}>
+                          <Text style={styles.reactBadgeText}>
+                            {uniq.join("")}
+                            {rs.length > 1 ? " " + rs.length : ""}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </Pressable>
+                    {!mine ? moreBtn : null}
+                  </View>
+                  {mine && m.id === lastMineId ? (
+                    <Text style={styles.seenText}>{m.read ? "Seen ✓✓" : "Sent ✓"}</Text>
+                  ) : null}
                 </View>
               );
             })}
+
+            {peerTyping ? (
+              <View style={styles.typingRow}>
+                <Text style={styles.typingText}>{chatUser.name} is typing…</Text>
+              </View>
+            ) : null}
           </ScrollView>
 
           {editingMsg ? (
@@ -3047,13 +3675,60 @@ export default function App() {
             </View>
           ) : null}
 
+          {replyMsg ? (
+            <View style={styles.editBar}>
+              <Ionicons name="return-up-back" size={18} color={BLUE} />
+              <Text style={styles.editBarText} numberOfLines={1}>
+                Replying to {replyMsg.sender_id === me ? "yourself" : chatUser.name}: {previewOf(replyMsg)}
+              </Text>
+              <TouchableOpacity onPress={() => setReplyMsg(null)}>
+                <Ionicons name="close" size={20} color="#65676B" />
+              </TouchableOpacity>
+            </View>
+          ) : null}
+
           {showEmoji && !recording ? (
-            <View style={styles.emojiPanel}>
-              {["😀","😂","😍","🥰","😘","😎","🤔","😢","😭","😡","👍","👎","🙏","❤️","🔥","🎉","💯","😴","🤝","👏","😅","🤗","😇","🥳"].map((e) => (
-                <TouchableOpacity key={e} style={styles.emojiBtn} onPress={() => setChatInput((t) => t + e)}>
-                  <Text style={styles.emojiText}>{e}</Text>
-                </TouchableOpacity>
-              ))}
+            <View style={styles.panelWrap}>
+              <View style={styles.panelTabs}>
+                {[["emoji", "Emoji"], ["sticker", "Stickers"], ["more", "More"]].map(([k, label]) => (
+                  <TouchableOpacity key={k} style={[styles.panelTab, panelTab === k && styles.panelTabOn]} onPress={() => setPanelTab(k)}>
+                    <Text style={[styles.panelTabText, panelTab === k && { color: BLUE }]}>{label}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              {panelTab === "emoji" ? (
+                <View style={styles.emojiPanelInner}>
+                  {CHAT_EMOJIS.map((e) => (
+                    <TouchableOpacity key={e} style={styles.emojiBtn} onPress={() => setChatInput((t) => t + e)}>
+                      <Text style={styles.emojiText}>{e}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              ) : null}
+
+              {panelTab === "sticker" ? (
+                <View style={styles.emojiPanelInner}>
+                  {STICKERS.map((e) => (
+                    <TouchableOpacity key={e} style={styles.stickerBtn} onPress={() => sendSticker(e)}>
+                      <Text style={styles.stickerPick}>{e}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              ) : null}
+
+              {panelTab === "more" ? (
+                <View style={styles.moreRowPanel}>
+                  <TouchableOpacity style={styles.moreItem} onPress={sendLocation}>
+                    <Ionicons name="location" size={28} color="#E41E3F" />
+                    <Text style={styles.moreItemText}>Location</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.moreItem} onPress={sendFile}>
+                    <Ionicons name="document-attach" size={28} color={BLUE} />
+                    <Text style={styles.moreItemText}>File</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : null}
             </View>
           ) : null}
 
@@ -3087,7 +3762,7 @@ export default function App() {
                     placeholder="Aa"
                     placeholderTextColor="#65676B"
                     value={chatInput}
-                    onChangeText={setChatInput}
+                    onChangeText={(v) => { setChatInput(v); notifyTyping(v); }}
                     onSubmitEditing={sendMessage}
                     returnKeyType="send"
                   />
@@ -3116,6 +3791,67 @@ export default function App() {
 
         {callOverlay}
 
+        {/* CHAT MENU: search / mute / delete chat */}
+        {chatMenu && chatUser ? (
+          <View style={styles.mmOverlay}>
+            <Pressable style={styles.mmBackdrop} onPress={() => setChatMenu(false)} />
+            <View style={styles.mmCard}>
+              <TouchableOpacity style={styles.mmRow} onPress={() => { setChatMenu(false); setChatSearch(""); }}>
+                <Ionicons name="search" size={22} color="#050505" />
+                <Text style={styles.mmRowText}>Search in conversation</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.mmRow}
+                onPress={() => { savePref(chatUser.id, { muted: !prefs[chatUser.id]?.muted }); setChatMenu(false); }}
+              >
+                <Ionicons name={prefs[chatUser.id]?.muted ? "notifications" : "notifications-off"} size={22} color="#050505" />
+                <Text style={styles.mmRowText}>{prefs[chatUser.id]?.muted ? "Unmute chat" : "Mute chat"}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.mmRow}
+                onPress={() => {
+                  if (!confirmClear) { setConfirmClear(true); return; }
+                  savePref(chatUser.id, { cleared_at: new Date().toISOString() });
+                  setChatMenu(false);
+                  showMessage("Chat মুছে ফেলা হয়েছে (শুধু তোমার কাছ থেকে)", "success");
+                }}
+              >
+                <Ionicons name="trash-outline" size={22} color="#E41E3F" />
+                <Text style={[styles.mmRowText, { color: "#E41E3F" }]}>
+                  {confirmClear ? "নিশ্চিত? আবার চাপো" : "Delete chat"}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : null}
+
+        {/* FORWARD PICKER */}
+        {forwardMsg ? (
+          <View style={styles.mmOverlay}>
+            <Pressable style={styles.mmBackdrop} onPress={() => setForwardMsg(null)} />
+            <View style={[styles.mmCard, { maxHeight: "70%" }]}>
+              <Text style={styles.fwdTitle}>Forward to…</Text>
+              <ScrollView>
+                {otherPeople.length === 0 ? (
+                  <Text style={styles.emptyText}>কেউ নেই।</Text>
+                ) : (
+                  otherPeople.map((u) => (
+                    <TouchableOpacity key={u.id} style={styles.personRow} onPress={() => forwardTo(u)}>
+                      <View style={{ paddingHorizontal: 14 }}>
+                        <Avatar name={u.name} size={40} uri={u.avatar_url} />
+                      </View>
+                      <View style={styles.personInfo}>
+                        <Text style={styles.personName}>{u.name}</Text>
+                      </View>
+                      <Text style={{ color: BLUE, fontWeight: "bold", paddingRight: 16 }}>Send</Text>
+                    </TouchableOpacity>
+                  ))
+                )}
+              </ScrollView>
+            </View>
+          </View>
+        ) : null}
+
         {/* MESSAGE MENU: react / edit / unsend */}
         {msgMenu ? (
           <View style={styles.mmOverlay}>
@@ -3135,6 +3871,19 @@ export default function App() {
                   );
                 })}
               </View>
+
+              {!msgMenu.deleted ? (
+                <>
+                  <TouchableOpacity style={styles.mmRow} onPress={() => { setReplyMsg(msgMenu); setMsgMenu(null); }}>
+                    <Ionicons name="return-up-back-outline" size={22} color="#050505" />
+                    <Text style={styles.mmRowText}>Reply</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.mmRow} onPress={() => { setForwardMsg(msgMenu); setMsgMenu(null); }}>
+                    <Ionicons name="arrow-redo-outline" size={22} color="#050505" />
+                    <Text style={styles.mmRowText}>Forward</Text>
+                  </TouchableOpacity>
+                </>
+              ) : null}
 
               {msgMenu.sender_id === me && !msgMenu.deleted ? (
                 <>
@@ -3178,6 +3927,9 @@ export default function App() {
               <Ionicons name="arrow-back" size={24} color={BLUE} />
             </TouchableOpacity>
             <Text style={styles.messengerTitle}>Messenger</Text>
+            <TouchableOpacity style={{ marginLeft: "auto", padding: 8 }} onPress={() => setShowNewGroup(true)}>
+              <Ionicons name="people-circle" size={32} color={BLUE} />
+            </TouchableOpacity>
           </View>
 
           {noticeBar}
@@ -3194,7 +3946,26 @@ export default function App() {
               </ScrollView>
             ) : null}
 
-            {conversations.length === 0 ? (
+            {groups.map((gr) => {
+              const last = groupMsgs.filter((m) => m.group_id === gr.id).slice(-1)[0];
+              const preview = !last
+                ? "নতুন গ্রুপ"
+                : (last.sender_id === me ? "You: " : ((profileMap[last.sender_id]?.name || "").split(" ")[0] + ": ")) +
+                  (last.media_type === "image" ? "📷 Photo" : last.media_type === "video" ? "🎥 Video" : last.content);
+              return (
+                <TouchableOpacity key={gr.id} style={styles.convoRow} onPress={() => setGroupChat(gr.id)}>
+                  <View style={styles.grpIconBig}>
+                    <Ionicons name="people" size={26} color="#fff" />
+                  </View>
+                  <View style={styles.convoInfo}>
+                    <Text style={styles.convoName} numberOfLines={1}>{gr.name}</Text>
+                    <Text style={styles.convoLast} numberOfLines={1}>{preview}</Text>
+                  </View>
+                </TouchableOpacity>
+              );
+            })}
+
+            {conversations.length === 0 && groups.length === 0 ? (
               <View style={styles.emptyFeed}>
                 <Ionicons name="chatbubbles-outline" size={48} color={BLUE} />
                 <Text style={styles.emptyTitle}>No messages yet</Text>
@@ -3214,7 +3985,7 @@ export default function App() {
                     </Text>
                     <Text style={[styles.convoLast, c.unread > 0 && styles.convoUnread]} numberOfLines={1}>
                       {c.last.sender_id === me ? "You: " : ""}
-                      {c.last.deleted ? "Message unsent" : c.last.media_type === "image" ? "📷 Photo" : c.last.media_type === "video" ? "🎥 Video" : c.last.media_type === "audio" ? "🎤 Voice message" : c.last.content} · {formatDate(c.last.created_at)}
+                      {c.last.deleted ? "Message unsent" : c.last.media_type === "image" ? "📷 Photo" : c.last.media_type === "video" ? "🎥 Video" : c.last.media_type === "audio" ? "🎤 Voice message" : c.last.media_type === "location" ? "📍 Location" : c.last.media_type === "file" ? "📎 File" : c.last.content} · {formatDate(c.last.created_at)}
                     </Text>
                   </View>
                   {c.unread > 0 ? <View style={styles.unreadDot} /> : null}
@@ -3223,6 +3994,39 @@ export default function App() {
             )}
           </ScrollView>
         </View>
+
+        {showNewGroup ? (
+          <View style={styles.mmOverlay}>
+            <Pressable style={styles.mmBackdrop} onPress={() => setShowNewGroup(false)} />
+            <View style={[styles.mmCard, { maxHeight: "80%", padding: 14 }]}>
+              <Text style={styles.sectionTitle}>New group</Text>
+              <TextInput
+                style={styles.settingsInput}
+                placeholder="গ্রুপের নাম"
+                placeholderTextColor="#8A8D91"
+                value={ngName}
+                onChangeText={setNgName}
+              />
+              <Text style={styles.detailLabel}>সদস্য বেছে নাও</Text>
+              <ScrollView style={{ maxHeight: 300, marginBottom: 10 }}>
+                {otherPeople.map((p) => (
+                  <TouchableOpacity
+                    key={p.id}
+                    style={styles.personRow}
+                    onPress={() => setNgSel((prev) => ({ ...prev, [p.id]: !prev[p.id] }))}
+                  >
+                    <Avatar name={p.name} size={40} uri={p.avatar_url} />
+                    <Text style={[styles.personName, { flex: 1, marginLeft: 12 }]}>{p.name}</Text>
+                    <Ionicons name={ngSel[p.id] ? "checkbox" : "square-outline"} size={24} color={BLUE} />
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
+              <TouchableOpacity style={styles.primaryBtnWide} onPress={createGroup} disabled={loading}>
+                {loading ? <ActivityIndicator color="#fff" size="small" /> : <Text style={styles.primaryBtnText}>Create group</Text>}
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : null}
       </View>
     );
   }
@@ -3311,7 +4115,7 @@ export default function App() {
 
           <TouchableOpacity
             style={styles.headerIcon}
-            onPress={() => { setChatUser(null); setShowMessenger(true); }}
+            onPress={() => { setChatUser(null); setGroupChat(null); setShowMessenger(true); }}
           >
             <Ionicons name="chatbubble-ellipses" size={20} color="#050505" />
             {unreadTotal > 0 ? (
@@ -3666,6 +4470,32 @@ export default function App() {
                   </TouchableOpacity>
                 </View>
 
+                {showDelete ? (
+                  <View style={styles.settingsCard}>
+                    <Text style={[styles.settingsHeading, { color: "#E41E3F" }]}>Delete account</Text>
+                    <Text style={{ color: "#65676B", fontSize: 13, lineHeight: 19, marginBottom: 10 }}>
+                      এতে তোমার প্রোফাইল, পোস্ট, কমেন্ট, লাইক আর মেসেজ চিরতরে মুছে যাবে। এটা ফেরানো যাবে না।
+                      নিশ্চিত করতে নিচে DELETE লেখো।
+                    </Text>
+                    <TextInput
+                      style={styles.settingsInput}
+                      placeholder="DELETE"
+                      placeholderTextColor="#8A8D91"
+                      value={delText}
+                      onChangeText={setDelText}
+                      autoCapitalize="characters"
+                    />
+                    <View style={{ flexDirection: "row", gap: 8 }}>
+                      <TouchableOpacity style={styles.secondaryBtn} onPress={() => { setShowDelete(false); setDelText(""); }}>
+                        <Text style={styles.secondaryBtnText}>Cancel</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity style={[styles.primaryBtn, { backgroundColor: "#E41E3F" }]} onPress={deleteAccount} disabled={loading}>
+                        {loading ? <ActivityIndicator color="#fff" size="small" /> : <Text style={styles.primaryBtnText}>Delete forever</Text>}
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ) : null}
+
                 <View style={styles.menuList}>
                   <TouchableOpacity style={styles.menuItem} onPress={() => setMenuView("saved")}>
                     <View style={styles.menuItemIcon}>
@@ -3681,6 +4511,22 @@ export default function App() {
                     </View>
                     <Text style={styles.menuItemText}>Blocked users</Text>
                     <Text style={styles.menuCount}>{blocks.length}</Text>
+                  </TouchableOpacity>
+
+                  {Platform.OS === "web" ? (
+                    <TouchableOpacity style={styles.menuItem} onPress={() => setDark((v) => !v)}>
+                      <View style={styles.menuItemIcon}>
+                        <Ionicons name={dark ? "sunny" : "moon"} size={20} color="#050505" />
+                      </View>
+                      <Text style={styles.menuItemText}>Dark mode: {dark ? "On" : "Off"}</Text>
+                    </TouchableOpacity>
+                  ) : null}
+
+                  <TouchableOpacity style={styles.menuItem} onPress={() => { setShowDelete((v) => !v); setDelText(""); }}>
+                    <View style={styles.menuItemIcon}>
+                      <Ionicons name="person-remove" size={20} color="#E41E3F" />
+                    </View>
+                    <Text style={[styles.menuItemText, { color: "#E41E3F" }]}>Delete account</Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity style={styles.menuItem} onPress={() => showMessage("Help & support শীঘ্রই আসছে!")}>
@@ -4330,7 +5176,7 @@ const styles = StyleSheet.create({
   callLocal: { position: "absolute", top: 20, right: 16, width: 110, height: 160, borderRadius: 14, overflow: "hidden", borderWidth: 2, borderColor: "#fff" },
   callBtns: { flexDirection: "row", gap: 22, alignItems: "center", justifyContent: "center", zIndex: 5 },
   callBtn: { width: 64, height: 64, borderRadius: 32, backgroundColor: "rgba(255,255,255,0.2)", alignItems: "center", justifyContent: "center" },
-  reelsWrap: { flex: 1, backgroundColor: "#000" },
+  reelsWrap: { flex: 1, backgroundColor: "#000", zIndex: 77 },
   reelEmpty: { flex: 1, alignItems: "center", justifyContent: "center", gap: 12, padding: 30 },
   reelEmptyText: { color: "#fff", fontSize: 15, textAlign: "center" },
   reelBottom: { position: "absolute", left: 14, right: 90, bottom: 24 },
@@ -4342,6 +5188,9 @@ const styles = StyleSheet.create({
   reelSide: { position: "absolute", right: 10, bottom: 40, alignItems: "center", gap: 18 },
   reelBtn: { alignItems: "center", gap: 2 },
   reelBtnText: { color: "#fff", fontSize: 12, fontWeight: "600" },
+  grpIcon: { width: 40, height: 40, borderRadius: 20, backgroundColor: BLUE, alignItems: "center", justifyContent: "center" },
+  grpIconBig: { width: 52, height: 52, borderRadius: 26, backgroundColor: BLUE, alignItems: "center", justifyContent: "center" },
+  grpName: { fontSize: 12, fontWeight: "700", color: "#65676B", marginBottom: 3 },
   moreMsg: { padding: 6, alignSelf: "center" },
   bubbleDeleted: { borderWidth: 1, borderColor: "#CED0D4", borderRadius: 18, paddingVertical: 8, paddingHorizontal: 13 },
   bubbleDeletedText: { color: "#65676B", fontSize: 14, fontStyle: "italic" },
@@ -4358,6 +5207,33 @@ const styles = StyleSheet.create({
   mmRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 13, paddingHorizontal: 18 },
   mmRowText: { flex: 1, fontSize: 16, fontWeight: "600", color: "#050505" },
   mmHint: { fontSize: 12, color: "#65676B" },
+  verifiedMark: { color: BLUE, fontSize: 15, fontWeight: "bold" },
+  seenText: { alignSelf: "flex-end", fontSize: 11, color: "#65676B", marginRight: 6, marginTop: -2, marginBottom: 6 },
+  typingRow: { paddingVertical: 4, paddingHorizontal: 6 },
+  typingText: { fontSize: 13, color: "#65676B", fontStyle: "italic" },
+  quoteBox: { borderLeftWidth: 3, borderLeftColor: "#8A8D91", backgroundColor: "rgba(0,0,0,0.07)", borderRadius: 6, paddingVertical: 4, paddingHorizontal: 8, marginBottom: 6 },
+  quoteBoxMine: { borderLeftColor: "#D6E6FF", backgroundColor: "rgba(255,255,255,0.18)" },
+  quoteName: { fontSize: 12, fontWeight: "bold", color: "#65676B" },
+  quoteText: { fontSize: 13, color: "#050505" },
+  fwdText: { fontSize: 11, color: "#65676B", fontStyle: "italic", marginBottom: 3 },
+  bubbleSticker: { backgroundColor: "transparent" },
+  stickerText: { fontSize: 64, lineHeight: 76 },
+  fileCard: { flexDirection: "row", alignItems: "center", gap: 10, minWidth: 180 },
+  fileSub: { fontSize: 12, color: "#65676B", marginTop: 2 },
+  chatSearchBar: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: "#F0F2F5" },
+  chatSearchInput: { flex: 1, fontSize: 15, color: "#050505", paddingVertical: 6, ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
+  panelWrap: { borderTopWidth: 1, borderTopColor: "#E4E6EB", backgroundColor: "#FFFFFF" },
+  panelTabs: { flexDirection: "row", borderBottomWidth: 1, borderBottomColor: "#E4E6EB" },
+  panelTab: { flex: 1, alignItems: "center", paddingVertical: 9, borderBottomWidth: 2, borderBottomColor: "transparent" },
+  panelTabOn: { borderBottomColor: BLUE },
+  panelTabText: { fontSize: 13, fontWeight: "bold", color: "#65676B" },
+  emojiPanelInner: { flexDirection: "row", flexWrap: "wrap", padding: 8 },
+  stickerBtn: { padding: 8 },
+  stickerPick: { fontSize: 44 },
+  moreRowPanel: { flexDirection: "row", gap: 28, padding: 18 },
+  moreItem: { alignItems: "center", gap: 6 },
+  moreItemText: { fontSize: 13, color: "#050505", fontWeight: "600" },
+  fwdTitle: { fontSize: 17, fontWeight: "bold", color: "#050505", paddingHorizontal: 18, paddingVertical: 10 },
   chatImage: { width: 220, height: 260, borderRadius: 12, backgroundColor: "#E4E6EB" },
   chatVideo: { width: 220, height: 260, borderRadius: 12, backgroundColor: "#000" },
   voiceRow: { flexDirection: "row", alignItems: "center", gap: 8, width: 200 },
