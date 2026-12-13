@@ -435,7 +435,16 @@ export default function App() {
   const [confirmClear, setConfirmClear] = useState(false);
   const [panelTab, setPanelTab] = useState("emoji");
   const [peerTyping, setPeerTyping] = useState(false);
-  const [prefs, setPrefs] = useState({}); // { peerId: { muted, cleared_at } }
+  const [prefs, setPrefs] = useState({}); // { peerId: { muted, pinned, archived, cleared_at } }
+  const [mTab, setMTab] = useState("chats"); // chats | people | notifs | menu
+  const [mFilter, setMFilter] = useState("all"); // all | unread | groups | requests | archived
+  const [mSearch, setMSearch] = useState("");
+  const [convoMenu, setConvoMenu] = useState(null);
+  const [showCompose, setShowCompose] = useState(false);
+  const [composeSearch, setComposeSearch] = useState("");
+  const [noteEdit, setNoteEdit] = useState(false);
+  const [noteText, setNoteText] = useState("");
+  const [storyFromMessenger, setStoryFromMessenger] = useState(false);
 
   // GROUP CHAT
   const [groups, setGroups] = useState([]);
@@ -636,6 +645,14 @@ export default function App() {
       supabase.removeChannel(channel);
     };
   }, [me]);
+
+  // after a story that was opened from Messenger ends, go back to Messenger
+  useEffect(() => {
+    if (!viewer && !creating && storyFromMessenger) {
+      setStoryFromMessenger(false);
+      setShowMessenger(true);
+    }
+  }, [viewer, creating, storyFromMessenger]);
 
   // AUTO CLOSE REACTION PICKER
   useEffect(() => {
@@ -882,7 +899,7 @@ export default function App() {
     // try with photo columns first; fall back if the SQL migration was not run yet
     let res = await supabase
       .from("profiles")
-      .select("id,name,avatar_url,cover_url,bio,lives_in,hometown,birthday,relationship,work,education,instagram,tiktok,youtube,linkedin,github,last_seen,verified")
+      .select("*")
       .order("name", { ascending: true });
     if (res.error) {
       res = await supabase.from("profiles").select("id,name").order("name", { ascending: true });
@@ -2498,7 +2515,7 @@ export default function App() {
     m.content;
 
   const fetchPrefs = async () => {
-    const { data, error } = await supabase.from("chat_prefs").select("peer_id,muted,cleared_at");
+    const { data, error } = await supabase.from("chat_prefs").select("*");
     if (error) { console.log("Prefs load error:", error.message); return; }
     const map = {};
     (data || []).forEach((r) => { map[r.peer_id] = r; });
@@ -2511,7 +2528,11 @@ export default function App() {
     const { error } = await supabase
       .from("chat_prefs")
       .upsert(
-        { user_id: me, peer_id: peerId, muted: !!next.muted, cleared_at: next.cleared_at || null },
+        {
+          user_id: me, peer_id: peerId, muted: !!next.muted, cleared_at: next.cleared_at || null,
+          ...(next.pinned !== undefined ? { pinned: !!next.pinned } : {}),
+          ...(next.archived !== undefined ? { archived: !!next.archived } : {}),
+        },
         { onConflict: "user_id,peer_id" }
       );
     if (error) showMessage("Save হয়নি: " + error.message, "error");
@@ -2722,6 +2743,58 @@ export default function App() {
 
   const formatClock = (date) =>
     new Date(date).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+  const listTime = (date) => {
+    const d = new Date(date);
+    const now = new Date();
+    if (d.toDateString() === now.toDateString()) {
+      return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }).toLowerCase();
+    }
+    if (now - d < 6 * 86400000) return d.toLocaleDateString([], { weekday: "short" });
+    return d.toLocaleDateString([], { day: "numeric", month: "short" });
+  };
+
+  const listPreview = (m) => {
+    if (!m) return "";
+    const mine = m.sender_id === me;
+    if (m.deleted) return mine ? "You unsent a message" : "Message unsent";
+    if (m.media_type === "image") return mine ? "You sent a photo." : "Sent a photo.";
+    if (m.media_type === "video") return mine ? "You sent a video." : "Sent a video.";
+    if (m.media_type === "audio") return mine ? "You sent a voice message." : "Sent a voice message.";
+    if (m.media_type === "location") return mine ? "You shared a location." : "Shared a location.";
+    if (m.media_type === "file") return mine ? "You sent a file." : "Sent a file.";
+    return (mine ? "You: " : "") + (m.content || "");
+  };
+
+  // MESSENGER NOTES (a short status above the avatar for 24 hours)
+  const noteOf = (id) => {
+    const pr = profileMap[id];
+    if (!pr || !pr.note || !pr.note_at) return "";
+    return Date.now() - new Date(pr.note_at).getTime() < 24 * 3600 * 1000 ? pr.note : "";
+  };
+
+  const saveNote = async (text) => {
+    const t = (text || "").trim().slice(0, 60);
+    const payload = t ? { note: t, note_at: new Date().toISOString() } : { note: null, note_at: null };
+    const { error } = await supabase.from("profiles").update(payload).eq("id", me);
+    if (error) { showMessage("Note save হয়নি: " + error.message, "error"); return; }
+    setNoteEdit(false);
+    setNoteText("");
+    fetchProfiles();
+  };
+
+  const togglePin = (peerId) => savePref(peerId, { pinned: !prefs[peerId]?.pinned });
+  const toggleArchive = (peerId) => savePref(peerId, { archived: !prefs[peerId]?.archived });
+
+  const leaveGroupById = async (gid) => {
+    try {
+      const { error } = await supabase.from("group_members").delete().eq("group_id", gid).eq("user_id", me);
+      if (error) throw error;
+      fetchGroups();
+    } catch (error) {
+      showMessage("গ্রুপ ছাড়া যায়নি: " + error.message, "error");
+    }
+  };
 
   const noticeBar = notice ? (
     <TouchableOpacity
@@ -4062,85 +4135,606 @@ export default function App() {
     );
   }
 
-  // ---------- MESSENGER: CHAT LIST ----------
+  // ---------- MESSENGER: HOME (chats / people / notifications / menu) ----------
   if (showMessenger) {
+    const q = mSearch.trim().toLowerCase();
+    const myNote = noteOf(me);
+    const goProfile = (uid) => { setShowMessenger(false); setChatUser(null); openProfile(uid); };
+    const isReq = (cid) =>
+      !visibleMessages.some((m) => m.sender_id === me && m.receiver_id === cid) &&
+      friendStatus(cid).state !== "friends" &&
+      !iFollow(cid);
+
+    const chatItems = conversations.map((c) => ({
+      kind: "chat", key: "c" + c.id, id: c.id, user: c.user, name: c.user.name || "", last: c.last,
+      time: c.last.created_at, unread: c.unread,
+      pinned: !!prefs[c.id]?.pinned, muted: !!prefs[c.id]?.muted, archived: !!prefs[c.id]?.archived,
+      request: isReq(c.id),
+    }));
+    const groupItems = groups.map((gr) => {
+      const last = groupMsgs.filter((m) => m.group_id === gr.id).slice(-1)[0];
+      return {
+        kind: "group", key: "g" + gr.id, id: gr.id, gr, name: gr.name || "Group", last,
+        time: last ? last.created_at : gr.created_at || new Date(0).toISOString(),
+        unread: 0, pinned: false, muted: false, archived: false, request: false,
+      };
+    });
+
+    let items = [...chatItems, ...groupItems];
+    if (mFilter === "archived") items = items.filter((i) => i.archived);
+    else {
+      items = items.filter((i) => !i.archived);
+      if (mFilter === "unread") items = items.filter((i) => i.unread > 0 && !i.request);
+      else if (mFilter === "groups") items = items.filter((i) => i.kind === "group");
+      else if (mFilter === "requests") items = items.filter((i) => i.request);
+      else items = items.filter((i) => !i.request);
+    }
+    if (q) items = items.filter((i) => i.name.toLowerCase().includes(q));
+    items.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || new Date(b.time) - new Date(a.time));
+
+    const requestCount = chatItems.filter((i) => i.request && !i.archived).length;
+    const stripPeople = [...otherPeople].sort((x, y) => (isOnline(y.id) ? 1 : 0) - (isOnline(x.id) ? 1 : 0)).slice(0, 20);
+    const inChats = new Set(chatItems.map((i) => i.id));
+    const morePeople = q ? otherPeople.filter((pp) => (pp.name || "").toLowerCase().includes(q) && !inChats.has(pp.id)) : [];
+    const chips = [
+      ["all", "All"], ["unread", "Unread"], ["groups", "Groups"],
+      ["requests", "Requests" + (requestCount ? " " + requestCount : "")], ["archived", "Archived"],
+    ];
+    const tabs = [
+      ["chats", "chatbubble", "chatbubble-outline", "Chats", unreadTotal],
+      ["people", "people", "people-outline", "People", incomingReqs.length],
+      ["notifs", "notifications", "notifications-outline", "Notifications", 0],
+      ["menu", "menu", "menu-outline", "Menu", 0],
+    ];
+    const composeList = composeSearch.trim()
+      ? otherPeople.filter((pp) => (pp.name || "").toLowerCase().includes(composeSearch.trim().toLowerCase()))
+      : otherPeople;
+
     return (
       <View style={styles.app}>
         <StatusBar barStyle="dark-content" />
         {callOverlay}
         <View style={styles.messengerWrap}>
-          <View style={styles.chatHeader}>
+          <View style={styles.mHeader}>
             <TouchableOpacity style={styles.backButton} onPress={() => setShowMessenger(false)}>
-              <Ionicons name="arrow-back" size={24} color={BLUE} />
+              <Ionicons name="arrow-back" size={24} color="#050505" />
             </TouchableOpacity>
-            <Text style={styles.messengerTitle}>Messenger</Text>
-            <TouchableOpacity style={{ marginLeft: "auto", padding: 8 }} onPress={() => setShowNewGroup(true)}>
-              <Ionicons name="people-circle" size={32} color={BLUE} />
+            <Text style={styles.mTitle}>
+              {mTab === "chats" ? "messenger" : mTab === "people" ? "People" : mTab === "notifs" ? "Notifications" : "Menu"}
+            </Text>
+            <View style={{ flex: 1 }} />
+            <TouchableOpacity style={styles.mIconBtn} onPress={() => { setComposeSearch(""); setShowCompose(true); }}>
+              <Ionicons name="create-outline" size={22} color="#050505" />
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.mIconBtn} onPress={() => setShowNewGroup(true)}>
+              <Ionicons name="people" size={21} color="#050505" />
             </TouchableOpacity>
           </View>
 
           {noticeBar}
 
-          <ScrollView>
-            {otherPeople.length > 0 ? (
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.peopleStrip}>
-                {otherPeople.map((p) => (
-                  <TouchableOpacity key={p.id} style={styles.peopleItem} onPress={() => openChat(p)}>
-                    <Avatar name={p.name} size={56} uri={p.avatar_url} online={isOnline(p.id)} />
-                    <Text style={styles.peopleName} numberOfLines={1}>{p.name}</Text>
+          {/* ---------------- CHATS ---------------- */}
+          {mTab === "chats" ? (
+            <ScrollView keyboardShouldPersistTaps="handled">
+              <View style={styles.mSearchBar}>
+                <Ionicons name="search" size={20} color="#65676B" />
+                <TextInput
+                  style={styles.mSearchInput}
+                  placeholder="Search"
+                  placeholderTextColor="#65676B"
+                  value={mSearch}
+                  onChangeText={setMSearch}
+                />
+                {mSearch ? (
+                  <TouchableOpacity onPress={() => setMSearch("")}>
+                    <Ionicons name="close-circle" size={18} color="#8A8D91" />
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+
+              {!q ? (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.mStrip}>
+                  <View style={styles.mStoryItem}>
+                    <TouchableOpacity
+                      style={styles.mNoteBubble}
+                      onPress={() => { setNoteText(myNote); setNoteEdit(true); }}
+                    >
+                      <Text style={styles.mNoteText} numberOfLines={2}>{myNote || "Add note"}</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      onPress={() => { setStoryFromMessenger(true); setShowMessenger(false); setCreating(true); }}
+                    >
+                      <Avatar name={userName} size={60} uri={avatarOf(me)} />
+                      <View style={styles.mAddPlus}>
+                        <Ionicons name="add" size={16} color="#fff" />
+                      </View>
+                    </TouchableOpacity>
+                    <Text style={styles.mStoryName} numberOfLines={1}>Add story</Text>
+                  </View>
+
+                  {stripPeople.map((pp) => {
+                    const hasStory = storyGroups.some((g) => g.uid === pp.id);
+                    const note = noteOf(pp.id);
+                    return (
+                      <View key={pp.id} style={styles.mStoryItem}>
+                        {note ? (
+                          <TouchableOpacity style={styles.mNoteBubble} onPress={() => openChat(pp)}>
+                            <Text style={styles.mNoteText} numberOfLines={2}>{note}</Text>
+                          </TouchableOpacity>
+                        ) : (
+                          <View style={styles.mNoteSpacer} />
+                        )}
+                        <TouchableOpacity
+                          onPress={() => {
+                            if (hasStory) {
+                              setStoryFromMessenger(true);
+                              setShowMessenger(false);
+                              setActiveTab("home");
+                              openStory(pp.id);
+                            } else openChat(pp);
+                          }}
+                        >
+                          <View style={[styles.mRing, hasStory && styles.mRingOn]}>
+                            <Avatar name={pp.name} size={hasStory ? 54 : 60} uri={pp.avatar_url} online={isOnline(pp.id)} />
+                          </View>
+                        </TouchableOpacity>
+                        <Text style={styles.mStoryName} numberOfLines={1}>{(pp.name || "").split(" ")[0]}</Text>
+                      </View>
+                    );
+                  })}
+                </ScrollView>
+              ) : null}
+
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.mChips}>
+                {chips.map(([k, label]) => (
+                  <TouchableOpacity
+                    key={k}
+                    style={[styles.mChip, mFilter === k && styles.mChipOn]}
+                    onPress={() => setMFilter(k)}
+                  >
+                    <Text style={[styles.mChipText, mFilter === k && styles.mChipTextOn]}>{label}</Text>
                   </TouchableOpacity>
                 ))}
               </ScrollView>
-            ) : null}
 
-            {groups.map((gr) => {
-              const last = groupMsgs.filter((m) => m.group_id === gr.id).slice(-1)[0];
-              const preview = !last
-                ? "নতুন গ্রুপ"
-                : (last.sender_id === me ? "You: " : ((profileMap[last.sender_id]?.name || "").split(" ")[0] + ": ")) +
-                  (last.media_type === "image" ? "📷 Photo" : last.media_type === "video" ? "🎥 Video" : last.content);
-              return (
-                <TouchableOpacity key={gr.id} style={styles.convoRow} onPress={() => setGroupChat(gr.id)}>
-                  <View style={styles.grpIconBig}>
-                    <Ionicons name="people" size={26} color="#fff" />
-                  </View>
-                  <View style={styles.convoInfo}>
-                    <Text style={styles.convoName} numberOfLines={1}>{gr.name}</Text>
-                    <Text style={styles.convoLast} numberOfLines={1}>{preview}</Text>
-                  </View>
-                </TouchableOpacity>
-              );
-            })}
+              {items.length === 0 && morePeople.length === 0 ? (
+                <View style={styles.emptyFeed}>
+                  <Ionicons name="chatbubbles-outline" size={48} color={BLUE} />
+                  <Text style={styles.emptyTitle}>
+                    {mFilter === "archived" ? "No archived chats" : mFilter === "requests" ? "No message requests" : mFilter === "unread" ? "No unread chats" : "No chats yet"}
+                  </Text>
+                  <Text style={styles.emptyText}>
+                    {otherPeople.length > 0
+                      ? "উপরের কারো ছবিতে চাপ দিয়ে বা ✏️ চেপে চ্যাট শুরু করো।"
+                      : "এখনো কেউ নেই। বন্ধুদের ShakilHub এ Sign Up করতে বলো।"}
+                  </Text>
+                </View>
+              ) : null}
 
-            {conversations.length === 0 && groups.length === 0 ? (
-              <View style={styles.emptyFeed}>
-                <Ionicons name="chatbubbles-outline" size={48} color={BLUE} />
-                <Text style={styles.emptyTitle}>No messages yet</Text>
-                <Text style={styles.emptyText}>
-                  {otherPeople.length > 0
-                    ? "উপরের কারো ছবিতে চাপ দিয়ে চ্যাট শুরু করো।"
-                    : "এখনো কেউ নেই। বন্ধুদের ShakilHub এ Sign Up করতে বলো।"}
+              {items.map((i) => {
+                const isGroup = i.kind === "group";
+                const preview = isGroup
+                  ? !i.last
+                    ? "নতুন গ্রুপ"
+                    : (i.last.sender_id === me ? "You: " : ((profileMap[i.last.sender_id]?.name || "").split(" ")[0] + ": ")) +
+                      (i.last.media_type === "image" ? "sent a photo." : i.last.media_type === "video" ? "sent a video." : i.last.content)
+                  : listPreview(i.last);
+                return (
+                  <TouchableOpacity
+                    key={i.key}
+                    style={styles.convoRow}
+                    onPress={() => (isGroup ? setGroupChat(i.id) : openChat(i.user))}
+                    onLongPress={() => { setConfirmClear(false); setConvoMenu(i); }}
+                    delayLongPress={350}
+                  >
+                    {isGroup ? (
+                      <View style={styles.grpIconBig}>
+                        <Ionicons name="people" size={26} color="#fff" />
+                      </View>
+                    ) : (
+                      <Avatar name={i.name} size={56} uri={i.user.avatar_url} online={isOnline(i.id)} />
+                    )}
+                    <View style={styles.convoInfo}>
+                      <View style={styles.mNameRow}>
+                        <Text style={[styles.convoName, i.unread > 0 && styles.convoUnread, { flexShrink: 1 }]} numberOfLines={1}>
+                          {i.name}
+                        </Text>
+                        {i.pinned ? <Ionicons name="pin" size={13} color="#65676B" /> : null}
+                        {i.muted ? <Ionicons name="notifications-off" size={13} color="#65676B" /> : null}
+                      </View>
+                      <Text style={[styles.convoLast, i.unread > 0 && styles.convoUnread]} numberOfLines={1}>
+                        {preview}
+                      </Text>
+                    </View>
+                    <View style={styles.mRowRight}>
+                      <Text style={styles.mRowTime}>{listTime(i.time)}</Text>
+                      {i.unread > 0 && !i.muted ? <View style={styles.unreadDot} /> : <View style={{ height: 12 }} />}
+                    </View>
+                    <TouchableOpacity
+                      style={styles.mMore}
+                      onPress={() => { setConfirmClear(false); setConvoMenu(i); }}
+                    >
+                      <Ionicons name="ellipsis-vertical" size={18} color="#8A8D91" />
+                    </TouchableOpacity>
+                  </TouchableOpacity>
+                );
+              })}
+
+              {morePeople.length > 0 ? (
+                <>
+                  <Text style={styles.mSectionTitle}>More people</Text>
+                  {morePeople.map((pp) => (
+                    <TouchableOpacity key={pp.id} style={styles.convoRow} onPress={() => openChat(pp)}>
+                      <Avatar name={pp.name} size={48} uri={pp.avatar_url} online={isOnline(pp.id)} />
+                      <View style={styles.convoInfo}>
+                        <Text style={styles.convoName} numberOfLines={1}>{pp.name}</Text>
+                        <Text style={styles.convoLast}>{activeText(pp.id) || "Start a chat"}</Text>
+                      </View>
+                    </TouchableOpacity>
+                  ))}
+                </>
+              ) : null}
+              <View style={{ height: 20 }} />
+            </ScrollView>
+          ) : null}
+
+          {/* ---------------- PEOPLE ---------------- */}
+          {mTab === "people" ? (
+            <ScrollView>
+              {incomingReqs.length > 0 ? (
+                <View style={styles.mBlock}>
+                  <Text style={styles.mSectionTitle}>Friend requests ({incomingReqs.length})</Text>
+                  {incomingReqs.map((r) => {
+                    const u = profileMap[r.sender_id] || { id: r.sender_id, name: "ShakilHub User" };
+                    return (
+                      <View key={r.id} style={styles.personRow}>
+                        <Avatar name={u.name} size={52} uri={u.avatar_url} online={isOnline(u.id)} />
+                        <View style={styles.personInfo}>
+                          <Text style={styles.personName}>{u.name}</Text>
+                          <View style={styles.personButtons}>
+                            <TouchableOpacity style={styles.primaryBtn} onPress={() => acceptFriend(r)}>
+                              <Text style={styles.primaryBtnText}>Confirm</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity style={styles.secondaryBtn} onPress={() => removeFriendRow(r)}>
+                              <Text style={styles.secondaryBtnText}>Delete</Text>
+                            </TouchableOpacity>
+                          </View>
+                        </View>
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              <View style={styles.mBlock}>
+                <Text style={styles.mSectionTitle}>
+                  Active now ({otherPeople.filter((pp) => isOnline(pp.id)).length})
                 </Text>
+                {otherPeople.filter((pp) => isOnline(pp.id)).length === 0 ? (
+                  <Text style={styles.emptyText}>এখন কেউ অনলাইনে নেই।</Text>
+                ) : (
+                  otherPeople.filter((pp) => isOnline(pp.id)).map((pp) => (
+                    <TouchableOpacity key={pp.id} style={styles.personRow} onPress={() => openChat(pp)}>
+                      <Avatar name={pp.name} size={48} uri={pp.avatar_url} online />
+                      <View style={styles.personInfo}>
+                        <Text style={styles.personName}>{pp.name}</Text>
+                        {noteOf(pp.id) ? <Text style={styles.chatStatus} numberOfLines={1}>{noteOf(pp.id)}</Text> : null}
+                      </View>
+                      <Ionicons name="chatbubble-ellipses" size={22} color={BLUE} />
+                    </TouchableOpacity>
+                  ))
+                )}
               </View>
-            ) : (
-              conversations.map((c) => (
-                <TouchableOpacity key={c.id} style={styles.convoRow} onPress={() => openChat(c.user)}>
-                  <Avatar name={c.user.name} size={52} uri={c.user.avatar_url} online={isOnline(c.id)} />
-                  <View style={styles.convoInfo}>
-                    <Text style={[styles.convoName, c.unread > 0 && styles.convoUnread]} numberOfLines={1}>
-                      {c.user.name}
-                    </Text>
-                    <Text style={[styles.convoLast, c.unread > 0 && styles.convoUnread]} numberOfLines={1}>
-                      {c.last.sender_id === me ? "You: " : ""}
-                      {c.last.deleted ? "Message unsent" : c.last.media_type === "image" ? "📷 Photo" : c.last.media_type === "video" ? "🎥 Video" : c.last.media_type === "audio" ? "🎤 Voice message" : c.last.media_type === "location" ? "📍 Location" : c.last.media_type === "file" ? "📎 File" : c.last.content} · {formatDate(c.last.created_at)}
-                    </Text>
+
+              <View style={styles.mBlock}>
+                <Text style={styles.mSectionTitle}>All people</Text>
+                {otherPeople.length === 0 ? (
+                  <Text style={styles.emptyText}>এখনো কেউ নেই। বন্ধুদের ShakilHub এ Sign Up করতে বলো।</Text>
+                ) : (
+                  otherPeople.map((pp) => (
+                    <View key={pp.id} style={styles.personRow}>
+                      <TouchableOpacity onPress={() => goProfile(pp.id)}>
+                        <Avatar name={pp.name} size={48} uri={pp.avatar_url} online={isOnline(pp.id)} />
+                      </TouchableOpacity>
+                      <View style={styles.personInfo}>
+                        <Text style={styles.personName}>{pp.name}</Text>
+                        <Text style={styles.chatStatus}>{activeText(pp.id)}</Text>
+                      </View>
+                      <TouchableOpacity style={styles.mMsgBtn} onPress={() => openChat(pp)}>
+                        <Text style={styles.primaryBtnText}>Message</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ))
+                )}
+              </View>
+            </ScrollView>
+          ) : null}
+
+          {/* ---------------- NOTIFICATIONS ---------------- */}
+          {mTab === "notifs" ? (
+            <ScrollView>
+              <View style={styles.mBlock}>
+                {requestCount > 0 ? (
+                  <TouchableOpacity
+                    style={styles.notifRow}
+                    onPress={() => { setMFilter("requests"); setMTab("chats"); }}
+                  >
+                    <View style={[styles.notifIcon, { backgroundColor: "#F7B125" }]}>
+                      <Ionicons name="mail-unread" size={18} color="#fff" />
+                    </View>
+                    <View style={styles.notifInfo}>
+                      <Text style={styles.notifText}>
+                        <Text style={styles.notifName}>{requestCount} message request{requestCount > 1 ? "s" : ""}</Text>
+                        {" — অপরিচিতদের মেসেজ"}
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                ) : null}
+
+                {unreadTotal > 0 ? (
+                  <TouchableOpacity style={styles.notifRow} onPress={() => { setMFilter("unread"); setMTab("chats"); }}>
+                    <View style={[styles.notifIcon, { backgroundColor: BLUE }]}>
+                      <Ionicons name="chatbubble" size={17} color="#fff" />
+                    </View>
+                    <View style={styles.notifInfo}>
+                      <Text style={styles.notifText}>
+                        <Text style={styles.notifName}>{unreadTotal} unread message{unreadTotal > 1 ? "s" : ""}</Text>
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                ) : null}
+
+                {notifications.length === 0 && requestCount === 0 && unreadTotal === 0 ? (
+                  <Text style={styles.emptyText}>এখনো কোনো Notification নেই।</Text>
+                ) : null}
+
+                {notifications.map((n) => (
+                  <View key={n.id} style={styles.notifRow}>
+                    <View style={[styles.notifIcon, { backgroundColor: n.type === "like" ? BLUE : "#45BD62" }]}>
+                      <Ionicons name={n.type === "like" ? "thumbs-up" : "chatbubble"} size={16} color="#fff" />
+                    </View>
+                    <View style={styles.notifInfo}>
+                      <Text style={styles.notifText}>
+                        <Text style={styles.notifName}>{n.name}</Text>
+                        {n.type === "like"
+                          ? " reacted " + (REACTIONS.find((r) => r.key === n.text)?.emoji || "👍") + " to your post."
+                          : " commented: " + n.text}
+                      </Text>
+                      {n.created_at ? <Text style={styles.notifTime}>{formatDate(n.created_at)}</Text> : null}
+                    </View>
                   </View>
-                  {c.unread > 0 ? <View style={styles.unreadDot} /> : null}
+                ))}
+              </View>
+            </ScrollView>
+          ) : null}
+
+          {/* ---------------- MENU ---------------- */}
+          {mTab === "menu" ? (
+            <ScrollView>
+              <TouchableOpacity style={styles.mProfile} onPress={() => goProfile(me)}>
+                <Avatar name={userName} size={64} uri={avatarOf(me)} online />
+                <View style={{ marginLeft: 14, flex: 1 }}>
+                  <Text style={styles.personName}>{userName}</Text>
+                  <Text style={styles.chatStatus}>View your profile</Text>
+                </View>
+                <Ionicons name="chevron-forward" size={20} color="#65676B" />
+              </TouchableOpacity>
+
+              <View style={styles.menuList}>
+                {Platform.OS === "web" ? (
+                  <TouchableOpacity style={styles.menuItem} onPress={() => setDark((v) => !v)}>
+                    <View style={styles.menuItemIcon}>
+                      <Ionicons name={dark ? "sunny" : "moon"} size={20} color="#050505" />
+                    </View>
+                    <Text style={styles.menuItemText}>Dark mode: {dark ? "On" : "Off"}</Text>
+                  </TouchableOpacity>
+                ) : null}
+
+                <TouchableOpacity style={styles.menuItem} onPress={() => { setNoteText(myNote); setNoteEdit(true); }}>
+                  <View style={styles.menuItemIcon}>
+                    <Ionicons name="chatbox-ellipses" size={20} color="#050505" />
+                  </View>
+                  <Text style={styles.menuItemText}>My note</Text>
+                  <Text style={styles.menuCount} numberOfLines={1}>{myNote || "None"}</Text>
                 </TouchableOpacity>
-              ))
-            )}
-          </ScrollView>
+
+                <TouchableOpacity style={styles.menuItem} onPress={() => { setMFilter("requests"); setMTab("chats"); }}>
+                  <View style={styles.menuItemIcon}>
+                    <Ionicons name="mail-unread" size={20} color="#050505" />
+                  </View>
+                  <Text style={styles.menuItemText}>Message requests</Text>
+                  <Text style={styles.menuCount}>{requestCount}</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity style={styles.menuItem} onPress={() => { setMFilter("archived"); setMTab("chats"); }}>
+                  <View style={styles.menuItemIcon}>
+                    <Ionicons name="archive" size={20} color="#050505" />
+                  </View>
+                  <Text style={styles.menuItemText}>Archived chats</Text>
+                  <Text style={styles.menuCount}>{chatItems.filter((i) => i.archived).length}</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity style={styles.menuItem} onPress={() => setShowNewGroup(true)}>
+                  <View style={styles.menuItemIcon}>
+                    <Ionicons name="people" size={20} color="#050505" />
+                  </View>
+                  <Text style={styles.menuItemText}>Create new group</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity style={styles.menuItem} onPress={() => setShowMessenger(false)}>
+                  <View style={styles.menuItemIcon}>
+                    <Ionicons name="home" size={20} color="#050505" />
+                  </View>
+                  <Text style={styles.menuItemText}>Back to ShakilHub</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity style={styles.menuItem} onPress={handleLogout}>
+                  <View style={styles.menuItemIcon}>
+                    <Ionicons name="log-out" size={20} color="#050505" />
+                  </View>
+                  <Text style={styles.menuItemText}>Log out</Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
+          ) : null}
+
+          {/* ---------------- BOTTOM TABS ---------------- */}
+          <View style={styles.mBottomBar}>
+            {tabs.map(([k, on, off, label, n]) => (
+              <TouchableOpacity
+                key={k}
+                style={styles.mTabItem}
+                onPress={() => { setMTab(k); if (k === "notifs") fetchNotifications(); }}
+              >
+                <View>
+                  <Ionicons name={mTab === k ? on : off} size={26} color={mTab === k ? BLUE : "#65676B"} />
+                  {n > 0 ? (
+                    <View style={styles.mTabBadge}>
+                      <Text style={styles.badgeText}>{n > 9 ? "9+" : n}</Text>
+                    </View>
+                  ) : null}
+                </View>
+                <Text style={[styles.mTabLabel, mTab === k && { color: BLUE }]}>{label}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
         </View>
+
+        {/* CHAT OPTIONS (long press / ⋮) */}
+        {convoMenu ? (
+          <View style={styles.mmOverlay}>
+            <Pressable style={styles.mmBackdrop} onPress={() => setConvoMenu(null)} />
+            <View style={styles.mmCard}>
+              <Text style={styles.fwdTitle} numberOfLines={1}>{convoMenu.name}</Text>
+              {convoMenu.kind === "chat" ? (
+                <>
+                  <TouchableOpacity style={styles.mmRow} onPress={() => { togglePin(convoMenu.id); setConvoMenu(null); }}>
+                    <Ionicons name={convoMenu.pinned ? "pin-outline" : "pin"} size={22} color="#050505" />
+                    <Text style={styles.mmRowText}>{convoMenu.pinned ? "Unpin" : "Pin chat"}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.mmRow} onPress={() => { savePref(convoMenu.id, { muted: !convoMenu.muted }); setConvoMenu(null); }}>
+                    <Ionicons name={convoMenu.muted ? "notifications" : "notifications-off"} size={22} color="#050505" />
+                    <Text style={styles.mmRowText}>{convoMenu.muted ? "Unmute" : "Mute"}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.mmRow} onPress={() => { toggleArchive(convoMenu.id); setConvoMenu(null); }}>
+                    <Ionicons name={convoMenu.archived ? "arrow-undo" : "archive"} size={22} color="#050505" />
+                    <Text style={styles.mmRowText}>{convoMenu.archived ? "Unarchive" : "Archive"}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.mmRow} onPress={() => { const u = convoMenu.id; setConvoMenu(null); goProfile(u); }}>
+                    <Ionicons name="person-circle-outline" size={22} color="#050505" />
+                    <Text style={styles.mmRowText}>View profile</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.mmRow}
+                    onPress={() => {
+                      if (!confirmClear) { setConfirmClear(true); return; }
+                      savePref(convoMenu.id, { cleared_at: new Date().toISOString() });
+                      setConvoMenu(null);
+                      showMessage("Chat মুছে ফেলা হয়েছে (শুধু তোমার কাছ থেকে)", "success");
+                    }}
+                  >
+                    <Ionicons name="trash-outline" size={22} color="#E41E3F" />
+                    <Text style={[styles.mmRowText, { color: "#E41E3F" }]}>
+                      {confirmClear ? "নিশ্চিত? আবার চাপো" : "Delete chat"}
+                    </Text>
+                  </TouchableOpacity>
+                </>
+              ) : (
+                <>
+                  <TouchableOpacity style={styles.mmRow} onPress={() => { const g = convoMenu.id; setConvoMenu(null); setGroupChat(g); }}>
+                    <Ionicons name="chatbubbles-outline" size={22} color="#050505" />
+                    <Text style={styles.mmRowText}>Open group</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.mmRow} onPress={() => { const g = convoMenu.id; setConvoMenu(null); leaveGroupById(g); }}>
+                    <Ionicons name="exit-outline" size={22} color="#E41E3F" />
+                    <Text style={[styles.mmRowText, { color: "#E41E3F" }]}>Leave group</Text>
+                  </TouchableOpacity>
+                </>
+              )}
+            </View>
+          </View>
+        ) : null}
+
+        {/* NEW MESSAGE */}
+        {showCompose ? (
+          <View style={styles.mmOverlay}>
+            <Pressable style={styles.mmBackdrop} onPress={() => setShowCompose(false)} />
+            <View style={[styles.mmCard, { maxHeight: "78%", padding: 14 }]}>
+              <Text style={styles.sectionTitle}>New message</Text>
+              <TextInput
+                style={styles.settingsInput}
+                placeholder="To: নাম লিখে খোঁজো"
+                placeholderTextColor="#8A8D91"
+                value={composeSearch}
+                onChangeText={setComposeSearch}
+                autoFocus
+              />
+              <TouchableOpacity
+                style={styles.personRow}
+                onPress={() => { setShowCompose(false); setShowNewGroup(true); }}
+              >
+                <View style={styles.grpIcon}>
+                  <Ionicons name="people" size={22} color="#fff" />
+                </View>
+                <Text style={[styles.personName, { flex: 1, marginLeft: 12 }]}>Create new group</Text>
+              </TouchableOpacity>
+              <ScrollView style={{ maxHeight: 340 }} keyboardShouldPersistTaps="handled">
+                {composeList.length === 0 ? (
+                  <Text style={styles.emptyText}>কাউকে পাওয়া যায়নি।</Text>
+                ) : (
+                  composeList.map((pp) => (
+                    <TouchableOpacity
+                      key={pp.id}
+                      style={styles.personRow}
+                      onPress={() => { setShowCompose(false); openChat(pp); }}
+                    >
+                      <Avatar name={pp.name} size={42} uri={pp.avatar_url} online={isOnline(pp.id)} />
+                      <View style={styles.personInfo}>
+                        <Text style={styles.personName}>{pp.name}</Text>
+                        {activeText(pp.id) ? <Text style={styles.chatStatus}>{activeText(pp.id)}</Text> : null}
+                      </View>
+                    </TouchableOpacity>
+                  ))
+                )}
+              </ScrollView>
+            </View>
+          </View>
+        ) : null}
+
+        {/* NOTE */}
+        {noteEdit ? (
+          <View style={styles.mmOverlay}>
+            <Pressable style={styles.mmBackdrop} onPress={() => setNoteEdit(false)} />
+            <View style={[styles.mmCard, { padding: 16 }]}>
+              <Text style={styles.sectionTitle}>Your note</Text>
+              <Text style={styles.chatStatus}>বন্ধুরা ২৪ ঘণ্টা পর্যন্ত তোমার ছবির উপরে এটা দেখবে।</Text>
+              <TextInput
+                style={[styles.settingsInput, { marginTop: 10 }]}
+                placeholder="কী ভাবছো?"
+                placeholderTextColor="#8A8D91"
+                value={noteText}
+                onChangeText={setNoteText}
+                maxLength={60}
+                autoFocus
+              />
+              <Text style={[styles.chatStatus, { textAlign: "right", marginBottom: 8 }]}>{noteText.length}/60</Text>
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                {myNote ? (
+                  <TouchableOpacity style={styles.secondaryBtn} onPress={() => saveNote("")}>
+                    <Text style={styles.secondaryBtnText}>Delete note</Text>
+                  </TouchableOpacity>
+                ) : (
+                  <TouchableOpacity style={styles.secondaryBtn} onPress={() => setNoteEdit(false)}>
+                    <Text style={styles.secondaryBtnText}>Cancel</Text>
+                  </TouchableOpacity>
+                )}
+                <TouchableOpacity style={styles.primaryBtn} onPress={() => saveNote(noteText)}>
+                  <Text style={styles.primaryBtnText}>Share</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        ) : null}
 
         {showNewGroup ? (
           <View style={styles.mmOverlay}>
@@ -4156,15 +4750,15 @@ export default function App() {
               />
               <Text style={styles.detailLabel}>সদস্য বেছে নাও</Text>
               <ScrollView style={{ maxHeight: 300, marginBottom: 10 }}>
-                {otherPeople.map((p) => (
+                {otherPeople.map((pp) => (
                   <TouchableOpacity
-                    key={p.id}
+                    key={pp.id}
                     style={styles.personRow}
-                    onPress={() => setNgSel((prev) => ({ ...prev, [p.id]: !prev[p.id] }))}
+                    onPress={() => setNgSel((prev) => ({ ...prev, [pp.id]: !prev[pp.id] }))}
                   >
-                    <Avatar name={p.name} size={40} uri={p.avatar_url} />
-                    <Text style={[styles.personName, { flex: 1, marginLeft: 12 }]}>{p.name}</Text>
-                    <Ionicons name={ngSel[p.id] ? "checkbox" : "square-outline"} size={24} color={BLUE} />
+                    <Avatar name={pp.name} size={40} uri={pp.avatar_url} />
+                    <Text style={[styles.personName, { flex: 1, marginLeft: 12 }]}>{pp.name}</Text>
+                    <Ionicons name={ngSel[pp.id] ? "checkbox" : "square-outline"} size={24} color={BLUE} />
                   </TouchableOpacity>
                 ))}
               </ScrollView>
@@ -5257,7 +5851,39 @@ const styles = StyleSheet.create({
   settingsInput: { backgroundColor: "#F0F2F5", borderRadius: 9, paddingHorizontal: 14, paddingVertical: 12, fontSize: 15, color: "#050505", marginBottom: 10, ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
   primaryBtnWide: { backgroundColor: BLUE, paddingVertical: 11, borderRadius: 8, alignItems: "center" },
 
-  // MESSENGER
+  // MESSENGER HOME
+  mHeader: { height: 60, flexDirection: "row", alignItems: "center", paddingHorizontal: 8, gap: 6 },
+  mTitle: { fontSize: 26, fontWeight: "800", color: "#050505", letterSpacing: -0.5 },
+  mIconBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: "#E4E6EB", alignItems: "center", justifyContent: "center" },
+  mSearchBar: { flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: "#F0F2F5", borderRadius: 24, marginHorizontal: 14, marginTop: 4, marginBottom: 8, paddingHorizontal: 14 },
+  mSearchInput: { flex: 1, fontSize: 16, color: "#050505", paddingVertical: 11, ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
+  mStrip: { paddingVertical: 6, paddingHorizontal: 8 },
+  mStoryItem: { alignItems: "center", width: 84, marginRight: 4 },
+  mNoteBubble: { maxWidth: 80, minHeight: 38, backgroundColor: "#E4E6EB", borderRadius: 14, paddingHorizontal: 8, paddingVertical: 5, marginBottom: -8, zIndex: 2, justifyContent: "center" },
+  mNoteText: { fontSize: 11, color: "#050505", textAlign: "center", lineHeight: 14 },
+  mNoteSpacer: { height: 30 },
+  mAddPlus: { position: "absolute", right: -2, bottom: -2, width: 24, height: 24, borderRadius: 12, backgroundColor: BLUE, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" },
+  mStoryName: { fontSize: 12, color: "#65676B", marginTop: 6, maxWidth: 76 },
+  mRing: { padding: 0, borderRadius: 34, borderWidth: 3, borderColor: "transparent", alignItems: "center", justifyContent: "center" },
+  mRingOn: { borderColor: "#F7B125", padding: 2 },
+  mChips: { paddingHorizontal: 10, paddingVertical: 10 },
+  mChip: { backgroundColor: "#F0F2F5", borderRadius: 18, paddingVertical: 8, paddingHorizontal: 16, marginRight: 8 },
+  mChipOn: { backgroundColor: "#E7F3FF" },
+  mChipText: { fontSize: 14, fontWeight: "700", color: "#65676B" },
+  mChipTextOn: { color: BLUE },
+  mNameRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  mRowRight: { alignItems: "flex-end", gap: 6, marginLeft: 8 },
+  mRowTime: { fontSize: 12, color: "#65676B" },
+  mMore: { paddingLeft: 8, paddingVertical: 6 },
+  mSectionTitle: { fontSize: 15, fontWeight: "bold", color: "#65676B", paddingHorizontal: 14, paddingTop: 12, paddingBottom: 4 },
+  mBlock: { paddingHorizontal: 6, paddingBottom: 8 },
+  mMsgBtn: { backgroundColor: BLUE, paddingVertical: 8, paddingHorizontal: 14, borderRadius: 18 },
+  mProfile: { flexDirection: "row", alignItems: "center", padding: 16, borderBottomWidth: 1, borderBottomColor: "#F0F2F5" },
+  mBottomBar: { flexDirection: "row", borderTopWidth: 1, borderTopColor: "#E4E6EB", backgroundColor: "#FFFFFF", paddingTop: 6, paddingBottom: 8 },
+  mTabItem: { flex: 1, alignItems: "center", gap: 2 },
+  mTabLabel: { fontSize: 11, color: "#65676B", fontWeight: "600" },
+  mTabBadge: { position: "absolute", top: -4, right: -10, minWidth: 17, height: 17, borderRadius: 9, backgroundColor: "#E41E3F", alignItems: "center", justifyContent: "center", paddingHorizontal: 3 },
+
   messengerWrap: { flex: 1, width: "100%", maxWidth: 700, alignSelf: "center", backgroundColor: "#FFFFFF" },
   chatHeader: { height: 60, flexDirection: "row", alignItems: "center", paddingHorizontal: 8, borderBottomWidth: 1, borderBottomColor: "#E4E6EB", gap: 8 },
   backButton: { padding: 8 },
