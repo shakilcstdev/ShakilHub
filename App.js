@@ -217,14 +217,26 @@ function StreamVideo({ stream, muted, mirror }) {
     style: { width: "100%", height: "100%", objectFit: "cover", transform: mirror ? "scaleX(-1)" : "none", backgroundColor: "#000" },
   });
 }
-function StreamAudio({ stream }) {
+function StreamAudio({ stream, onBlocked }) {
   const ref = useRef(null);
-  useEffect(() => { if (ref.current) ref.current.srcObject = stream || null; }, [stream]);
-  return React.createElement("audio", { ref, autoPlay: true });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.srcObject = stream || null;
+    if (stream) {
+      const p = el.play();
+      if (p && p.catch) p.catch(() => { if (onBlocked) onBlocked(); });
+    }
+  }, [stream]);
+  return React.createElement("audio", { ref, autoPlay: true, playsInline: true });
 }
 
-function CallView({ call, incoming, localStream, remoteStream, secs, muted, camOff, onAccept, onDecline, onEnd, onMute, onCam }) {
+function CallView({
+  call, incoming, localStream, remoteStream, secs, muted, camOff, facing, speakerOn,
+  onAccept, onDecline, onEnd, onMute, onCam, onFlip, onSpeaker,
+}) {
   const fmt = (t) => Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0");
+  const [soundBlocked, setSoundBlocked] = useState(false);
 
   if (incoming && !call) {
     return (
@@ -249,42 +261,74 @@ function CallView({ call, incoming, localStream, remoteStream, secs, muted, camO
   if (!call) return null;
   const video = call.kind === "video";
   const status = call.status === "connected" ? fmt(secs) : call.status === "calling" ? "Calling…" : "Connecting…";
+  const localHasVideo = !!localStream && localStream.getVideoTracks().length > 0;
+  const camOn = localHasVideo && !camOff;
+  const showRemoteVideo = video && !!remoteStream && remoteStream.getVideoTracks().length > 0;
+  const showSelfBg = video && !showRemoteVideo && camOn;
 
   return (
     <View style={styles.callOverlay}>
-      {video && remoteStream ? (
-        <View style={styles.callRemote}><StreamVideo stream={remoteStream} /></View>
+      {showRemoteVideo ? (
+        <View style={styles.callRemote}><StreamVideo stream={remoteStream} muted /></View>
       ) : null}
-      {!video && remoteStream ? <StreamAudio stream={remoteStream} /> : null}
+      {remoteStream ? <StreamAudio stream={remoteStream} onBlocked={() => setSoundBlocked(true)} /> : null}
 
-      {video && remoteStream ? (
+      {soundBlocked && remoteStream ? (
+        <TouchableOpacity
+          style={styles.soundBtn}
+          onPress={() => {
+            document.querySelectorAll("audio,video").forEach((el) => { try { el.play(); } catch (e) {} });
+            setSoundBlocked(false);
+          }}
+        >
+          <Ionicons name="volume-high" size={20} color="#111" />
+          <Text style={styles.soundBtnText}>Tap to turn on sound</Text>
+        </TouchableOpacity>
+      ) : null}
+
+      {showSelfBg ? (
+        <View style={styles.callRemote}>
+          <StreamVideo stream={localStream} muted mirror={facing === "user"} />
+          <View style={styles.callDim} />
+        </View>
+      ) : null}
+
+      {showRemoteVideo ? (
         <View style={styles.callTopInfo}>
           <Text style={styles.callName}>{call.peerName}</Text>
           <Text style={styles.callSub}>{status}</Text>
         </View>
       ) : (
-        <View style={styles.callCenter}>
-          <Avatar name={call.peerName} size={110} />
+        <View style={showSelfBg ? styles.callTopCenter : styles.callCenter}>
+          <Avatar name={call.peerName} size={showSelfBg ? 92 : 120} />
           <Text style={styles.callName}>{call.peerName}</Text>
           <Text style={styles.callSub}>{status}</Text>
         </View>
       )}
 
-      {video && localStream && !camOff ? (
-        <View style={styles.callLocal}><StreamVideo stream={localStream} muted mirror /></View>
+      {showRemoteVideo && camOn ? (
+        <View style={styles.callLocal}>
+          <StreamVideo stream={localStream} muted mirror={facing === "user"} />
+        </View>
       ) : null}
 
       <View style={styles.callBtns}>
-        <TouchableOpacity style={[styles.callBtn, muted && { backgroundColor: "#fff" }]} onPress={onMute}>
+        <TouchableOpacity style={[styles.callBtn, camOn && styles.callBtnOn]} onPress={onCam}>
+          <Ionicons name={camOn ? "videocam" : "videocam-off"} size={26} color={camOn ? "#111" : "#fff"} />
+        </TouchableOpacity>
+        <TouchableOpacity style={[styles.callBtn, muted && styles.callBtnOn]} onPress={onMute}>
           <Ionicons name={muted ? "mic-off" : "mic"} size={26} color={muted ? "#111" : "#fff"} />
         </TouchableOpacity>
-        {video ? (
-          <TouchableOpacity style={[styles.callBtn, camOff && { backgroundColor: "#fff" }]} onPress={onCam}>
-            <Ionicons name={camOff ? "videocam-off" : "videocam"} size={26} color={camOff ? "#111" : "#fff"} />
+        <TouchableOpacity style={[styles.callBtn, speakerOn && styles.callBtnOn]} onPress={onSpeaker}>
+          <Ionicons name={speakerOn ? "volume-high" : "volume-medium"} size={26} color={speakerOn ? "#111" : "#fff"} />
+        </TouchableOpacity>
+        {camOn ? (
+          <TouchableOpacity style={styles.callBtn} onPress={onFlip}>
+            <Ionicons name="camera-reverse" size={26} color="#fff" />
           </TouchableOpacity>
         ) : null}
         <TouchableOpacity style={[styles.callBtn, { backgroundColor: "#E41E3F" }]} onPress={onEnd}>
-          <Ionicons name="call" size={28} color="#fff" style={{ transform: [{ rotate: "135deg" }] }} />
+          <Ionicons name="call" size={26} color="#fff" style={{ transform: [{ rotate: "135deg" }] }} />
         </TouchableOpacity>
       </View>
     </View>
@@ -1864,7 +1908,10 @@ export default function App() {
   const [callSecs, setCallSecs] = useState(0);
   const [muted, setMuted] = useState(false);
   const [camOff, setCamOff] = useState(false);
+  const [facing, setFacing] = useState("user");
+  const [speakerOn, setSpeakerOn] = useState(false);
   const callRef = useRef(null);
+  const wakeRef = useRef(null);
   const incomingRef = useRef(null);
   const pcRef = useRef(null);
   const localRef = useRef(null);
@@ -1904,7 +1951,17 @@ export default function App() {
     }
   };
 
+  const holdScreen = async () => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.wakeLock) {
+        wakeRef.current = await navigator.wakeLock.request("screen");
+      }
+    } catch (e) {}
+  };
+
   const teardownCall = () => {
+    try { if (wakeRef.current) wakeRef.current.release(); } catch (e) {}
+    wakeRef.current = null;
     clearTimeout(ringTimer.current);
     try { if (pcRef.current) pcRef.current.close(); } catch (e) {}
     pcRef.current = null;
@@ -1914,6 +1971,7 @@ export default function App() {
     pendingIce.current = [];
     connectedAt.current = 0;
     setLocalStream(null); setRemoteStream(null); setMuted(false); setCamOff(false); setCallSecs(0);
+    setFacing("user"); setSpeakerOn(false);
     callRef.current = null;
     setCall(null);
   };
@@ -1972,7 +2030,8 @@ export default function App() {
         roomRef.current.send({ type: "broadcast", event: "ice", payload: { c: e.candidate.toJSON() } });
       }
     };
-    pc.ontrack = (e) => setRemoteStream(e.streams[0]);
+    // a fresh MediaStream each time so the screen updates when the other side turns the camera on later
+    pc.ontrack = (e) => setRemoteStream(new MediaStream(e.streams[0].getTracks()));
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "connected" && callRef.current && !connectedAt.current) {
         connectedAt.current = Date.now();
@@ -2023,6 +2082,10 @@ export default function App() {
       else pendingIce.current.push(payload.c);
     });
     ch.on("broadcast", { event: "end" }, () => finishCall(false));
+    // the other person turned an audio call into a video call
+    ch.on("broadcast", { event: "upgrade" }, () => {
+      if (callRef.current) updateCall({ ...callRef.current, kind: "video" });
+    });
 
     await new Promise((resolve) => {
       ch.subscribe((st) => { if (st === "SUBSCRIBED") resolve(); });
@@ -2046,6 +2109,7 @@ export default function App() {
       localRef.current = stream;
       setLocalStream(stream);
       updateCall({ peerId: peer.id, peerName: peer.name, kind, status: "calling", role: "caller", callId });
+      holdScreen();
       await joinRoom(peer.id);
       createPeer(stream);
       await sendInviteEvent(peer.id, "invite", { from: me, name: userName, kind, callId });
@@ -2071,6 +2135,7 @@ export default function App() {
       localRef.current = stream;
       setLocalStream(stream);
       updateCall({ peerId: inv.from, peerName: inv.name, kind: inv.kind, status: "connecting", role: "callee", callId: inv.callId });
+      holdScreen();
       await joinRoom(inv.from);
       createPeer(stream);
       roomRef.current.send({ type: "broadcast", event: "accept", payload: {} });
@@ -2092,9 +2157,87 @@ export default function App() {
     const tr = localRef.current?.getAudioTracks()[0];
     if (tr) { tr.enabled = !tr.enabled; setMuted(!tr.enabled); }
   };
-  const toggleCam = () => {
+
+  // camera on in the middle of a call (audio -> video), or when it was missing at the start
+  const startLocalVideo = async () => {
+    const c = callRef.current;
+    const pc = pcRef.current;
+    if (!c || !pc) return;
+    try {
+      const ns = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facing } }, audio: false });
+      const track = ns.getVideoTracks()[0];
+      let stream = localRef.current;
+      if (!stream) { stream = new MediaStream(); localRef.current = stream; }
+      stream.addTrack(track);
+      pc.addTrack(track, stream);
+      setLocalStream(new MediaStream(stream.getTracks()));
+      setCamOff(false);
+      if (c.kind !== "video") {
+        updateCall({ ...c, kind: "video" });
+        roomRef.current?.send({ type: "broadcast", event: "upgrade", payload: {} });
+      }
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      roomRef.current?.send({ type: "broadcast", event: "offer", payload: { sdp: pc.localDescription } });
+    } catch (e) {
+      showMessage(mediaErrorText(e), "error");
+    }
+  };
+
+  const toggleCam = async () => {
     const tr = localRef.current?.getVideoTracks()[0];
-    if (tr) { tr.enabled = !tr.enabled; setCamOff(!tr.enabled); }
+    if (!tr) { await startLocalVideo(); return; }
+    tr.enabled = !tr.enabled;
+    setCamOff(!tr.enabled);
+  };
+
+  const flipCamera = async () => {
+    const pc = pcRef.current;
+    const stream = localRef.current;
+    const old = stream?.getVideoTracks()[0];
+    if (!pc || !stream || !old) return;
+    const next = facing === "user" ? "environment" : "user";
+    old.stop();
+    const swap = async (ns) => {
+      const track = ns.getVideoTracks()[0];
+      track.enabled = !camOff;
+      const sender = pc.getSenders().find((s) => s.track === old) || pc.getSenders().find((s) => s.track && s.track.kind === "video");
+      if (sender) await sender.replaceTrack(track);
+      stream.removeTrack(old);
+      stream.addTrack(track);
+      setLocalStream(new MediaStream(stream.getTracks()));
+    };
+    try {
+      let ns;
+      try { ns = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { exact: next } }, audio: false }); }
+      catch (e1) { ns = await navigator.mediaDevices.getUserMedia({ video: { facingMode: next }, audio: false }); }
+      await swap(ns);
+      setFacing(next);
+    } catch (e) {
+      try { await swap(await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false })); } catch (e2) {}
+      showMessage("অন্য ক্যামেরা চালু করা যায়নি", "error");
+    }
+  };
+
+  const toggleSpeaker = async () => {
+    const els = Array.from(document.querySelectorAll("video,audio")).filter((el) => el.srcObject && !el.muted);
+    if (!els.length || typeof els[0].setSinkId !== "function") {
+      showMessage("এই অ্যাপ/ব্রাউজারে Speaker বদলানো যায় না। ফোনের Volume বাড়াও।");
+      return;
+    }
+    try {
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const outs = devs.filter((d) => d.kind === "audiooutput");
+      const want = !speakerOn;
+      const pick = want
+        ? outs.find((d) => /speaker/i.test(d.label))
+        : outs.find((d) => /earpiece|receiver|phone/i.test(d.label)) || outs.find((d) => d.deviceId === "default");
+      if (!pick) { showMessage("Speaker বদলানোর অপশন পাওয়া যায়নি।"); return; }
+      await Promise.all(els.map((el) => el.setSinkId(pick.deviceId)));
+      setSpeakerOn(want);
+    } catch (e) {
+      showMessage("Speaker বদলানো যায়নি: " + e.message, "error");
+    }
   };
 
   // listen for incoming calls on my own channel
@@ -2141,11 +2284,15 @@ export default function App() {
         secs={callSecs}
         muted={muted}
         camOff={camOff}
+        facing={facing}
+        speakerOn={speakerOn}
         onAccept={acceptCall}
         onDecline={declineCall}
         onEnd={() => finishCall(true)}
         onMute={toggleMute}
         onCam={toggleCam}
+        onFlip={flipCamera}
+        onSpeaker={toggleSpeaker}
       />
     ) : null;
 
@@ -5167,15 +5314,23 @@ const styles = StyleSheet.create({
   srTabOn: { borderBottomColor: BLUE },
   srTabText: { fontWeight: "bold", color: "#65676B" },
   hdrCall: { padding: 8 },
-  callOverlay: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "#111", zIndex: 300, alignItems: "center", justifyContent: "space-between", paddingVertical: 40 },
+
+  // CALL SCREEN
+  callOverlay: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "#111", zIndex: 300, alignItems: "center", justifyContent: "center" },
   callCenter: { flex: 1, alignItems: "center", justifyContent: "center", gap: 10 },
+  callTopCenter: { position: "absolute", top: 70, left: 0, right: 0, alignItems: "center", gap: 8 },
   callName: { color: "#fff", fontSize: 26, fontWeight: "bold", marginTop: 6 },
-  callSub: { color: "#C9CCD1", fontSize: 16 },
+  callSub: { color: "#E4E6EB", fontSize: 16 },
   callRemote: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0 },
-  callTopInfo: { position: "absolute", top: 24, left: 20 },
+  callDim: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.38)" },
+  callTopInfo: { position: "absolute", top: 24, left: 20, right: 140, zIndex: 6 },
   callLocal: { position: "absolute", top: 20, right: 16, width: 110, height: 160, borderRadius: 14, overflow: "hidden", borderWidth: 2, borderColor: "#fff" },
-  callBtns: { flexDirection: "row", gap: 22, alignItems: "center", justifyContent: "center", zIndex: 5 },
-  callBtn: { width: 64, height: 64, borderRadius: 32, backgroundColor: "rgba(255,255,255,0.2)", alignItems: "center", justifyContent: "center" },
+  callBtns: { position: "absolute", left: 0, right: 0, bottom: 34, flexDirection: "row", gap: 12, alignItems: "center", justifyContent: "center", zIndex: 10 },
+  soundBtn: { position: "absolute", top: 120, alignSelf: "center", zIndex: 12, flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "#fff", paddingVertical: 10, paddingHorizontal: 16, borderRadius: 22 },
+  soundBtnText: { color: "#111", fontWeight: "bold", fontSize: 14 },
+  callBtn: { width: 56, height: 56, borderRadius: 28, backgroundColor: "rgba(255,255,255,0.2)", alignItems: "center", justifyContent: "center" },
+  callBtnOn: { backgroundColor: "#FFFFFF" },
+
   reelsWrap: { flex: 1, backgroundColor: "#000", zIndex: 77 },
   reelEmpty: { flex: 1, alignItems: "center", justifyContent: "center", gap: 12, padding: 30 },
   reelEmptyText: { color: "#fff", fontSize: 15, textAlign: "center" },
