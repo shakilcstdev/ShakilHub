@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, StatusBar,
   ActivityIndicator, Alert, Platform, Image, KeyboardAvoidingView, Pressable, Linking,
+  RefreshControl, useWindowDimensions,
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
@@ -58,6 +59,12 @@ const TABS = [
   { key: "notifications", icon: "notifications", off: "notifications-outline" },
   { key: "menu", icon: "menu", off: "menu" },
 ];
+
+const FEELINGS = [
+  ["😊", "Happy"], ["😍", "Loved"], ["🥳", "Celebrating"], ["🤩", "Excited"], ["😎", "Cool"], ["🙏", "Blessed"],
+  ["😇", "Grateful"], ["🤔", "Thoughtful"], ["😢", "Sad"], ["😡", "Angry"], ["😴", "Tired"], ["🤒", "Sick"],
+];
+const postImgsOf = (p) => (p && p.image_urls && p.image_urls.length ? p.image_urls : p && p.image_url ? [p.image_url] : []);
 
 const AVATAR_COLORS = ["#1877F2", "#42B72A", "#F5A623", "#E41E3F", "#8E44AD", "#00A5A5"];
 
@@ -149,6 +156,68 @@ function PostImage({ uri }) {
   }, [uri]);
   const clamped = Math.min(1.91, Math.max(0.8, ratio));
   return <Image source={{ uri }} style={[styles.postImage, { aspectRatio: clamped }]} resizeMode="cover" />;
+}
+
+// POST IMAGES: Facebook-style photo grid (1 to 5+ photos)
+function PostImages({ list, onOpen }) {
+  const [w, setW] = useState(0);
+  const n = list.length;
+  if (n === 1) {
+    return (
+      <TouchableOpacity activeOpacity={0.95} onPress={() => onOpen(0)}>
+        <PostImage uri={list[0]} />
+      </TouchableOpacity>
+    );
+  }
+  const GAP = 2;
+  const cell = (i, width, height, extra) => (
+    <TouchableOpacity key={i} activeOpacity={0.9} onPress={() => onOpen(i)} style={{ width, height, overflow: "hidden" }}>
+      <Image source={{ uri: list[i] }} style={{ width: "100%", height: "100%" }} resizeMode="cover" />
+      {extra ? (
+        <View style={styles.moreOverlay}>
+          <Text style={styles.moreText}>+{extra}</Text>
+        </View>
+      ) : null}
+    </TouchableOpacity>
+  );
+  let body = null;
+  if (w) {
+    const half = (w - GAP) / 2;
+    const third = (w - GAP * 2) / 3;
+    if (n === 2) {
+      body = <View style={{ flexDirection: "row", gap: GAP }}>{cell(0, half, half)}{cell(1, half, half)}</View>;
+    } else if (n === 3) {
+      body = (
+        <View style={{ gap: GAP }}>
+          {cell(0, w, w * 0.66)}
+          <View style={{ flexDirection: "row", gap: GAP }}>{cell(1, half, half * 0.75)}{cell(2, half, half * 0.75)}</View>
+        </View>
+      );
+    } else if (n === 4) {
+      body = (
+        <View style={{ gap: GAP }}>
+          <View style={{ flexDirection: "row", gap: GAP }}>{cell(0, half, half)}{cell(1, half, half)}</View>
+          <View style={{ flexDirection: "row", gap: GAP }}>{cell(2, half, half)}{cell(3, half, half)}</View>
+        </View>
+      );
+    } else {
+      body = (
+        <View style={{ gap: GAP }}>
+          <View style={{ flexDirection: "row", gap: GAP }}>{cell(0, half, half * 0.8)}{cell(1, half, half * 0.8)}</View>
+          <View style={{ flexDirection: "row", gap: GAP }}>
+            {cell(2, third, third * 0.9)}
+            {cell(3, third, third * 0.9)}
+            {cell(4, third, third * 0.9, n > 5 ? n - 5 : 0)}
+          </View>
+        </View>
+      );
+    }
+  }
+  return (
+    <View style={styles.imgGrid} onLayout={(e) => setW(e.nativeEvent.layout.width)}>
+      {body}
+    </View>
+  );
 }
 
 // VIDEO PLAYER
@@ -446,6 +515,26 @@ export default function App() {
   const [noteText, setNoteText] = useState("");
   const [storyFromMessenger, setStoryFromMessenger] = useState(false);
 
+  // FACEBOOK-STYLE EXTRAS
+  const { width: winW } = useWindowDimensions();
+  const wide = Platform.OS === "web" && winW >= 1100;
+  const [selectedImages, setSelectedImages] = useState([]);
+  const [showPostModal, setShowPostModal] = useState(false);
+  const [postFeeling, setPostFeeling] = useState(null);
+  const [postBg, setPostBg] = useState(null);
+  const [showFeelings, setShowFeelings] = useState(false);
+  const [photoViewer, setPhotoViewer] = useState(null); // { list, index }
+  const [feedCount, setFeedCount] = useState(10);
+  const [likeRows, setLikeRows] = useState([]);
+  const [reactList, setReactList] = useState(null);
+  const [expandedText, setExpandedText] = useState({});
+  const [profileTab, setProfileTab] = useState("posts");
+  const [notifSeen, setNotifSeen] = useState(() => {
+    try {
+      return Platform.OS === "web" && typeof localStorage !== "undefined" ? Number(localStorage.getItem("sh_notif_seen") || 0) : 0;
+    } catch (e) { return 0; }
+  });
+
   // GROUP CHAT
   const [groups, setGroups] = useState([]);
   const [groupMembers, setGroupMembers] = useState([]);
@@ -645,6 +734,25 @@ export default function App() {
       supabase.removeChannel(channel);
     };
   }, [me]);
+
+  // NOTIFICATIONS: unread badge (everything newer than the last time the tab was closed)
+  const markNotifSeen = () => {
+    const t = Date.now();
+    setNotifSeen(t);
+    try {
+      if (Platform.OS === "web" && typeof localStorage !== "undefined") localStorage.setItem("sh_notif_seen", String(t));
+    } catch (e) {}
+  };
+  useEffect(() => {
+    if (activeTab !== "notifications") return;
+    return () => markNotifSeen();
+  }, [activeTab]);
+  useEffect(() => {
+    if (!me || !posts.length) return;
+    fetchNotifications();
+    const t = setInterval(() => { fetchNotifications(); }, 60000);
+    return () => clearInterval(t);
+  }, [me, posts.length, profiles.length]);
 
   // after a story that was opened from Messenger ends, go back to Messenger
   useEffect(() => {
@@ -880,6 +988,7 @@ export default function App() {
       setLikes(myLikes);
       setLikeCounts(counts);
       setReactionStats(stats);
+      setLikeRows((likeData || []).map((r) => ({ post_id: r.post_id, user_id: r.user_id, reaction: r.reaction || "like" })));
 
       const { data: commentData, error: commentError } = await supabase.from("comments").select("post_id");
       if (commentError) throw commentError;
@@ -1161,11 +1270,12 @@ export default function App() {
       const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!permission.granted) { showMessage("Photo select করতে Gallery permission দিতে হবে", "error"); return; }
       const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images"], allowsEditing: false, quality: 0.8,
+        mediaTypes: ["images"], allowsEditing: false, quality: 0.8, allowsMultipleSelection: true, selectionLimit: 10,
       });
       if (!result.canceled && result.assets?.length) {
-        setSelectedImage(result.assets[0]);
+        setSelectedImages((prev) => [...prev, ...result.assets].slice(0, 10));
         setSelectedVideo(null);
+        setPostBg(null);
       }
     } catch (error) {
       showMessage("ছবি নির্বাচন করা যায়নি: " + error.message, "error");
@@ -1186,7 +1296,8 @@ export default function App() {
           return;
         }
         setSelectedVideo(asset);
-        setSelectedImage(null);
+        setSelectedImages([]);
+        setPostBg(null);
       }
     } catch (error) {
       showMessage("Video নির্বাচন করা যায়নি: " + error.message, "error");
@@ -1216,6 +1327,7 @@ export default function App() {
   // ---------- PROFILE ----------
   const openProfile = (uid) => {
     setViewUserId(uid === me ? null : uid);
+    setProfileTab("posts");
     setFollowList(null);
     setEditDetails(false);
     setActiveTab("menu");
@@ -1509,8 +1621,18 @@ export default function App() {
   };
 
   // ---------- POSTS ----------
+  const resetPostDraft = () => {
+    setMentionsDraft([]);
+    setPostText("");
+    setSelectedImages([]);
+    setSelectedVideo(null);
+    setPostFeeling(null);
+    setPostBg(null);
+    setShowFeelings(false);
+  };
+
   const createPost = async () => {
-    if (!postText.trim() && !selectedImage && !selectedVideo) {
+    if (!postText.trim() && selectedImages.length === 0 && !selectedVideo) {
       showMessage("কিছু লিখো অথবা ছবি/ভিডিও নির্বাচন করো", "error");
       return;
     }
@@ -1518,27 +1640,29 @@ export default function App() {
 
     setLoading(true);
     try {
-      let imageUrl = null;
+      const urls = [];
+      for (const a of selectedImages) urls.push(await uploadMedia(a, "image"));
       let videoUrl = null;
-      if (selectedImage) imageUrl = await uploadMedia(selectedImage, "image");
       if (selectedVideo) videoUrl = await uploadMedia(selectedVideo, "video");
 
       const { data, error } = await supabase
         .from("posts")
         .insert({
-          user_id: me, user_name: userName, content: postText.trim(), image_url: imageUrl, video_url: videoUrl,
+          user_id: me, user_name: userName, content: postText.trim(),
+          image_url: urls[0] || null, video_url: videoUrl,
           privacy: postPrivacy,
           mentions: mentionsDraft.filter((m) => postText.includes("@" + m.name)),
+          ...(urls.length > 1 ? { image_urls: urls } : {}),
+          ...(postFeeling ? { feeling: postFeeling } : {}),
+          ...(postBg && !urls.length && !videoUrl && postText.trim() ? { bg_color: postBg } : {}),
         })
         .select()
         .single();
       if (error) throw error;
 
       setPosts((previous) => [data, ...previous]);
-      setMentionsDraft([]);
-      setPostText("");
-      setSelectedImage(null);
-      setSelectedVideo(null);
+      resetPostDraft();
+      setShowPostModal(false);
       showMessage("তোমার Post Publish হয়েছে!", "success");
     } catch (error) {
       showMessage("Post করা যায়নি: " + error.message, "error");
@@ -1823,6 +1947,11 @@ export default function App() {
       ...previous,
       [postId]: Math.max(0, (previous[postId] || 0) + (removing ? -1 : current ? 0 : 1)),
     }));
+
+    setLikeRows((previous) => {
+      const rest = previous.filter((r) => !(r.post_id === postId && r.user_id === me));
+      return removing ? rest : [...rest, { post_id: postId, user_id: me, reaction }];
+    });
 
     setReactionStats((previous) => {
       const stats = { ...(previous[postId] || {}) };
@@ -2823,6 +2952,9 @@ export default function App() {
     const original = post.shared_post_id ? postById(post.shared_post_id) : null;
     const origOk = !!original && canSee(original);
     const isSaved = saved.includes(String(post.id));
+    const imgs = postImgsOf(post);
+    const longText = !!post.content && post.content.length > 280 && !expandedText[post.id];
+    const shownText = longText ? post.content.slice(0, 280).trim() + "…" : post.content;
 
     const allComments = (comments[post.id] || []).filter((c) => !blocks.includes(c.user_id));
     const topComments = allComments.filter((c) => !c.parent_id);
@@ -2882,6 +3014,7 @@ export default function App() {
                 {posterName}
                 {profileMap[post.user_id]?.verified ? <Text style={styles.verifiedMark}> ✔</Text> : null}
                 {post.shared_post_id ? <Text style={styles.postSharedTag}> shared a post</Text> : null}
+                {post.feeling ? <Text style={styles.postSharedTag}> is feeling {post.feeling}</Text> : null}
               </Text>
             </TouchableOpacity>
             <View style={styles.postMetaRow}>
@@ -2960,10 +3093,23 @@ export default function App() {
             </View>
           </View>
         ) : post.content ? (
-          renderRich(post.content, post.mentions, styles.postContent)
+          post.bg_color && imgs.length === 0 && !post.video_url ? (
+            <View style={[styles.bgPost, { backgroundColor: post.bg_color }]}>
+              <Text style={styles.bgPostText}>{post.content}</Text>
+            </View>
+          ) : (
+            <>
+              {renderRich(shownText, post.mentions, styles.postContent)}
+              {longText ? (
+                <TouchableOpacity onPress={() => setExpandedText((prev) => ({ ...prev, [post.id]: true }))}>
+                  <Text style={styles.seeMore}>See more</Text>
+                </TouchableOpacity>
+              ) : null}
+            </>
+          )
         ) : null}
 
-        {post.image_url ? <PostImage uri={post.image_url} /> : null}
+        {imgs.length ? <PostImages list={imgs} onOpen={(i) => setPhotoViewer({ list: imgs, index: i })} /> : null}
         {post.video_url ? <PostVideo uri={post.video_url} style={styles.postVideo} autoSize /> : null}
 
         {post.shared_post_id ? (
@@ -2984,7 +3130,9 @@ export default function App() {
                   </View>
                 </View>
                 {original.content ? renderRich(original.content, original.mentions, styles.embedText) : null}
-                {original.image_url ? <PostImage uri={original.image_url} /> : null}
+                {postImgsOf(original).length ? (
+                  <PostImages list={postImgsOf(original)} onOpen={(i) => setPhotoViewer({ list: postImgsOf(original), index: i })} />
+                ) : null}
                 {original.video_url ? <PostVideo uri={original.video_url} style={styles.postVideo} autoSize /> : null}
               </>
             ) : (
@@ -3036,7 +3184,7 @@ export default function App() {
           </View>
 
           {likeTotal > 0 ? (
-            <View style={styles.reactionSummary}>
+            <TouchableOpacity style={styles.reactionSummary} onPress={() => setReactList(post.id)}>
               <View style={styles.reactionIcons}>
                 {(topReactions.length ? topReactions : [REACTIONS[0]]).map((r, index) => (
                   <View
@@ -3048,7 +3196,7 @@ export default function App() {
                 ))}
               </View>
               <Text style={styles.fbCount}>{likeTotal}</Text>
-            </View>
+            </TouchableOpacity>
           ) : null}
         </View>
 
@@ -3404,17 +3552,78 @@ export default function App() {
           </View>
         ) : null}
 
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>{isMe ? "Your posts" : "Posts"}</Text>
+        <View style={styles.ptabs}>
+          {[["posts", "Posts"], ["photos", "Photos"], ["videos", "Videos"], ["friends", "Friends"]].map(([k, label]) => (
+            <TouchableOpacity key={k} style={[styles.ptab, profileTab === k && styles.ptabOn]} onPress={() => setProfileTab(k)}>
+              <Text style={[styles.ptabText, profileTab === k && { color: BLUE }]}>{label}</Text>
+            </TouchableOpacity>
+          ))}
         </View>
 
-        {list.length === 0 ? (
-          <View style={styles.emptyFeed}>
-            <Text style={styles.emptyText}>এখনো কোনো Post নেই।</Text>
-          </View>
-        ) : (
-          list.map(renderPost)
-        )}
+        {(() => {
+          const photos = list.flatMap((x) => postImgsOf(x));
+          const vids = list.filter((x) => x.video_url);
+          const friendIds = friendReqs
+            .filter((x) => x.status === "accepted" && (x.sender_id === uid || x.receiver_id === uid))
+            .map((x) => (x.sender_id === uid ? x.receiver_id : x.sender_id));
+
+          if (profileTab === "photos") {
+            return photos.length === 0 ? (
+              <View style={styles.emptyFeed}><Text style={styles.emptyText}>এখনো কোনো ছবি নেই।</Text></View>
+            ) : (
+              <View style={styles.photoGrid}>
+                {photos.map((u, i) => (
+                  <TouchableOpacity key={u + i} style={styles.photoCell} onPress={() => setPhotoViewer({ list: photos, index: i })}>
+                    <Image source={{ uri: u }} style={{ width: "100%", height: "100%" }} resizeMode="cover" />
+                  </TouchableOpacity>
+                ))}
+              </View>
+            );
+          }
+          if (profileTab === "videos") {
+            return vids.length === 0 ? (
+              <View style={styles.emptyFeed}><Text style={styles.emptyText}>এখনো কোনো ভিডিও নেই।</Text></View>
+            ) : (
+              vids.map(renderPost)
+            );
+          }
+          if (profileTab === "friends") {
+            return (
+              <View style={styles.section}>
+                <Text style={styles.sectionTitle}>Friends ({friendIds.length})</Text>
+                {friendIds.length === 0 ? (
+                  <Text style={styles.emptyText}>এখনো কোনো বন্ধু নেই।</Text>
+                ) : (
+                  friendIds.map((id) => {
+                    const u = profileMap[id] || { id, name: "ShakilHub User" };
+                    return (
+                      <View key={id} style={styles.personRow}>
+                        <TouchableOpacity onPress={() => openProfile(id)}>
+                          <Avatar name={u.name} size={52} uri={u.avatar_url} online={isOnline(id)} />
+                        </TouchableOpacity>
+                        <View style={styles.personInfo}>
+                          <TouchableOpacity onPress={() => openProfile(id)}>
+                            <Text style={styles.personName}>{u.name}</Text>
+                          </TouchableOpacity>
+                        </View>
+                        {id !== me ? (
+                          <TouchableOpacity style={styles.mMsgBtn} onPress={() => openChat({ id, name: u.name })}>
+                            <Text style={styles.primaryBtnText}>Message</Text>
+                          </TouchableOpacity>
+                        ) : null}
+                      </View>
+                    );
+                  })
+                )}
+              </View>
+            );
+          }
+          return list.length === 0 ? (
+            <View style={styles.emptyFeed}><Text style={styles.emptyText}>এখনো কোনো Post নেই।</Text></View>
+          ) : (
+            list.map(renderPost)
+          );
+        })()}
       </>
     );
   };
@@ -4838,6 +5047,59 @@ export default function App() {
 
   // ---------- MAIN APP ----------
   const videoPosts = visiblePosts.filter((p) => !!p.video_url);
+  const feedPosts = visiblePosts.slice(0, feedCount);
+  const today = new Date();
+  const memories = visiblePosts.filter((p) => {
+    if (p.user_id !== me) return false;
+    const d = new Date(p.created_at);
+    return d.getMonth() === today.getMonth() && d.getDate() === today.getDate() && d.getFullYear() < today.getFullYear();
+  });
+  const suggestions = otherPeople.filter((pp) => friendStatus(pp.id).state === "none").slice(0, 10);
+  const notifUnread = notifications.filter((n) => n.created_at && new Date(n.created_at).getTime() > notifSeen).length;
+
+  const leftSidebar = (
+    <ScrollView style={styles.sideCol} showsVerticalScrollIndicator={false}>
+      <TouchableOpacity style={styles.sideItem} onPress={() => openProfile(me)}>
+        <Avatar name={userName} size={36} uri={avatarOf(me)} />
+        <Text style={styles.sideText} numberOfLines={1}>{userName}</Text>
+      </TouchableOpacity>
+      {[
+        ["people", "Friends", () => setActiveTab("friends"), BLUE],
+        ["play-circle", "Reels", () => setActiveTab("video"), "#F3425F"],
+        ["notifications", "Notifications", () => setActiveTab("notifications"), "#F7B125"],
+        ["bookmark", "Saved", () => { setViewUserId(null); setMenuView("saved"); setActiveTab("menu"); }, "#8E44AD"],
+        ["chatbubble-ellipses", "Messenger", () => { setChatUser(null); setGroupChat(null); setShowMessenger(true); }, "#00A5A5"],
+        ["moon", dark ? "Light mode" : "Dark mode", () => setDark((v) => !v), "#65676B"],
+      ].map(([icon, label, onPress, color]) => (
+        <TouchableOpacity key={label} style={styles.sideItem} onPress={onPress}>
+          <Ionicons name={icon} size={30} color={color} />
+          <Text style={styles.sideText}>{label}</Text>
+        </TouchableOpacity>
+      ))}
+    </ScrollView>
+  );
+
+  const rightSidebar = (
+    <ScrollView style={styles.sideCol} showsVerticalScrollIndicator={false}>
+      {incomingReqs.length > 0 ? (
+        <TouchableOpacity style={styles.sideItem} onPress={() => setActiveTab("friends")}>
+          <Ionicons name="person-add" size={26} color={BLUE} />
+          <Text style={styles.sideText}>{incomingReqs.length} friend request{incomingReqs.length > 1 ? "s" : ""}</Text>
+        </TouchableOpacity>
+      ) : null}
+      <Text style={styles.sideTitle}>Contacts</Text>
+      {otherPeople.length === 0 ? (
+        <Text style={[styles.emptyText, { textAlign: "left", paddingHorizontal: 8 }]}>এখনো কেউ নেই।</Text>
+      ) : (
+        [...otherPeople].sort((x, y) => (isOnline(y.id) ? 1 : 0) - (isOnline(x.id) ? 1 : 0)).map((pp) => (
+          <TouchableOpacity key={pp.id} style={styles.sideItem} onPress={() => openChat(pp)}>
+            <Avatar name={pp.name} size={36} uri={pp.avatar_url} online={isOnline(pp.id)} />
+            <Text style={styles.sideText} numberOfLines={1}>{pp.name}</Text>
+          </TouchableOpacity>
+        ))
+      )}
+    </ScrollView>
+  );
 
   return (
     <View style={styles.app}>
@@ -4887,13 +5149,36 @@ export default function App() {
                   <Text style={styles.badgeText}>{incomingReqs.length > 9 ? "9+" : incomingReqs.length}</Text>
                 </View>
               ) : null}
+              {tab.key === "notifications" && notifUnread > 0 && !active ? (
+                <View style={styles.tabBadge}>
+                  <Text style={styles.badgeText}>{notifUnread > 9 ? "9+" : notifUnread}</Text>
+                </View>
+              ) : null}
             </TouchableOpacity>
           );
         })}
       </View>
 
+      <View style={styles.mainRow}>
+      {wide ? leftSidebar : null}
+      <View style={{ flex: 1 }}>
       {activeTab === "video" ? renderReels() : (
-      <ScrollView style={styles.feedScroll} contentContainerStyle={styles.feedContent}>
+      <ScrollView
+        style={styles.feedScroll}
+        contentContainerStyle={styles.feedContent}
+        scrollEventThrottle={250}
+        onScroll={(e) => {
+          const n = e.nativeEvent;
+          if (activeTab === "home" && n.contentOffset.y + n.layoutMeasurement.height > n.contentSize.height - 700) {
+            setFeedCount((c) => (c < visiblePosts.length ? c + 10 : c));
+          }
+        }}
+        refreshControl={
+          activeTab === "home" ? (
+            <RefreshControl refreshing={postsLoading} onRefresh={() => { setFeedCount(10); fetchPosts(); fetchStories(); }} />
+          ) : undefined
+        }
+      >
         {noticeBar}
 
         {/* HOME */}
@@ -4904,72 +5189,25 @@ export default function App() {
                 <TouchableOpacity onPress={() => openProfile(me)}>
                   <Avatar name={userName} uri={avatarOf(me)} />
                 </TouchableOpacity>
-                <TextInput
-                  style={styles.postInput}
-                  placeholder={`What's on your mind, ${userName}?`}
-                  placeholderTextColor="#65676B"
-                  value={postText}
-                  onChangeText={setPostText}
-                  multiline
-                />
+                <TouchableOpacity style={styles.composerPill} onPress={() => setShowPostModal(true)}>
+                  <Text style={styles.composerPillText} numberOfLines={1}>{`What's on your mind, ${userName}?`}</Text>
+                </TouchableOpacity>
               </View>
-
-              {mentionSuggestions.length > 0 ? (
-                <View style={styles.mentionBox}>
-                  {mentionSuggestions.map((m) => (
-                    <TouchableOpacity key={m.id} style={styles.mentionRow} onPress={() => pickMention(m)}>
-                      <Avatar name={m.name} size={28} uri={m.avatar_url} />
-                      <Text style={styles.mentionText}>{m.name}</Text>
-                    </TouchableOpacity>
-                  ))}
-                </View>
-              ) : null}
-
-              {selectedImage ? (
-                <View style={styles.previewBox}>
-                  <Image source={{ uri: selectedImage.uri }} style={styles.previewImage} />
-                  <TouchableOpacity style={styles.removeImage} onPress={() => setSelectedImage(null)}>
-                    <Ionicons name="close" size={18} color="#fff" />
-                  </TouchableOpacity>
-                </View>
-              ) : null}
-
-              {selectedVideo ? (
-                <View style={styles.previewBox}>
-                  <PostVideo uri={selectedVideo.uri} style={styles.previewVideo} />
-                  <TouchableOpacity style={styles.removeImage} onPress={() => setSelectedVideo(null)}>
-                    <Ionicons name="close" size={18} color="#fff" />
-                  </TouchableOpacity>
-                </View>
-              ) : null}
 
               <View style={styles.composerDivider} />
 
               <View style={styles.composerActions}>
-                <TouchableOpacity style={styles.composerAction} onPress={pickImage}>
+                <TouchableOpacity style={styles.composerAction} onPress={() => { setShowPostModal(true); pickImage(); }}>
                   <Ionicons name="images" size={22} color="#45BD62" />
                   <Text style={styles.composerActionText}>Photo</Text>
                 </TouchableOpacity>
-
-                <TouchableOpacity style={styles.composerAction} onPress={pickVideo}>
+                <TouchableOpacity style={styles.composerAction} onPress={() => { setShowPostModal(true); pickVideo(); }}>
                   <Ionicons name="videocam" size={22} color="#F3425F" />
                   <Text style={styles.composerActionText}>Video</Text>
                 </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={styles.privacyChip}
-                  onPress={() => setPostPrivacy(PRIVACY_ORDER[(PRIVACY_ORDER.indexOf(postPrivacy) + 1) % PRIVACY_ORDER.length])}
-                >
-                  <Ionicons name={PRIVACY[postPrivacy].icon} size={16} color="#65676B" />
-                  <Text style={styles.privacyText}>{PRIVACY[postPrivacy].label}</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity style={styles.postButton} onPress={createPost} disabled={loading}>
-                  {loading ? (
-                    <ActivityIndicator color="#fff" size="small" />
-                  ) : (
-                    <Text style={styles.postButtonText}>Post</Text>
-                  )}
+                <TouchableOpacity style={styles.composerAction} onPress={() => { setShowPostModal(true); setShowFeelings(true); }}>
+                  <Ionicons name="happy" size={22} color="#F7B125" />
+                  <Text style={styles.composerActionText}>Feeling</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -5036,7 +5274,46 @@ export default function App() {
                 <Text style={styles.emptyText}>এখনো কোনো Post নেই। প্রথম Post টি তুমি করো!</Text>
               </View>
             ) : (
-              visiblePosts.map(renderPost)
+              <>
+                {memories.length > 0 ? (
+                  <>
+                    <View style={styles.memCard}>
+                      <Ionicons name="time" size={22} color={BLUE} />
+                      <View style={{ marginLeft: 10, flex: 1 }}>
+                        <Text style={styles.memTitle}>On this day</Text>
+                        <Text style={styles.memSub}>আগের বছরগুলোতে আজকের দিনে তোমার {memories.length}টি পোস্ট</Text>
+                      </View>
+                    </View>
+                    {memories.map(renderPost)}
+                  </>
+                ) : null}
+
+                {feedPosts.map((p, i) => (
+                  <React.Fragment key={p.id}>
+                    {renderPost(p)}
+                    {i === 2 && suggestions.length > 0 ? (
+                      <View style={styles.sugWrap}>
+                        <Text style={styles.sectionTitle}>People you may know</Text>
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                          {suggestions.map((pp) => (
+                            <View key={pp.id} style={styles.sugCard}>
+                              <TouchableOpacity onPress={() => openProfile(pp.id)} style={{ alignItems: "center" }}>
+                                <Avatar name={pp.name} size={84} uri={pp.avatar_url} />
+                                <Text style={styles.sugName} numberOfLines={1}>{pp.name}</Text>
+                              </TouchableOpacity>
+                              <TouchableOpacity style={styles.primaryBtnWide} onPress={() => sendFriendReq(pp.id)}>
+                                <Text style={styles.primaryBtnText}>Add friend</Text>
+                              </TouchableOpacity>
+                            </View>
+                          ))}
+                        </ScrollView>
+                      </View>
+                    ) : null}
+                  </React.Fragment>
+                ))}
+
+                {visiblePosts.length > feedCount ? <ActivityIndicator style={{ padding: 16 }} color={BLUE} /> : null}
+              </>
             )}
           </>
         ) : null}
@@ -5139,7 +5416,10 @@ export default function App() {
               </Text>
             ) : (
               notifications.map((n) => (
-                <View key={n.id} style={styles.notifRow}>
+                <View
+                  key={n.id}
+                  style={[styles.notifRow, n.created_at && new Date(n.created_at).getTime() > notifSeen && styles.notifRowNew]}
+                >
                   <View style={[styles.notifIcon, { backgroundColor: n.type === "like" ? BLUE : "#45BD62" }]}>
                     <Ionicons name={n.type === "like" ? "thumbs-up" : "chatbubble"} size={16} color="#fff" />
                   </View>
@@ -5293,6 +5573,9 @@ export default function App() {
         <View style={{ height: 30 }} />
       </ScrollView>
       )}
+      </View>
+      {wide ? rightSidebar : null}
+      </View>
 
       {callOverlay}
 
@@ -5369,6 +5652,213 @@ export default function App() {
               searchPosts.map(renderPost)
             )}
           </ScrollView>
+        </View>
+      ) : null}
+
+      {/* CREATE POST (Facebook style) */}
+      {showPostModal ? (
+        <View style={styles.srOverlay}>
+          <View style={styles.pmHeader}>
+            <TouchableOpacity onPress={() => { setShowPostModal(false); setShowFeelings(false); }}>
+              <Ionicons name="arrow-back" size={24} color="#050505" />
+            </TouchableOpacity>
+            <Text style={styles.pmTitle}>Create post</Text>
+            <TouchableOpacity
+              style={[styles.pmPostBtn, !(postText.trim() || selectedImages.length || selectedVideo) && { opacity: 0.45 }]}
+              onPress={createPost}
+              disabled={loading || !(postText.trim() || selectedImages.length || selectedVideo)}
+            >
+              {loading ? <ActivityIndicator color="#fff" size="small" /> : <Text style={styles.primaryBtnText}>POST</Text>}
+            </TouchableOpacity>
+          </View>
+
+          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.feedContent}>
+            <View style={styles.pmUserRow}>
+              <Avatar name={userName} uri={avatarOf(me)} size={46} />
+              <View style={{ marginLeft: 10, flex: 1 }}>
+                <Text style={styles.postUserName}>
+                  {userName}
+                  {postFeeling ? <Text style={styles.postSharedTag}> is feeling {postFeeling}</Text> : null}
+                </Text>
+                <TouchableOpacity
+                  style={[styles.privacyChip, { alignSelf: "flex-start", marginTop: 4 }]}
+                  onPress={() => setPostPrivacy(PRIVACY_ORDER[(PRIVACY_ORDER.indexOf(postPrivacy) + 1) % PRIVACY_ORDER.length])}
+                >
+                  <Ionicons name={PRIVACY[postPrivacy].icon} size={14} color="#65676B" />
+                  <Text style={styles.privacyText}>{PRIVACY[postPrivacy].label}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            <View
+              style={
+                postBg && selectedImages.length === 0 && !selectedVideo
+                  ? [styles.pmBgBox, { backgroundColor: postBg }]
+                  : null
+              }
+            >
+              <TextInput
+                style={[styles.pmInput, postBg && selectedImages.length === 0 && !selectedVideo && styles.pmInputBg]}
+                placeholder={`What's on your mind, ${userName}?`}
+                placeholderTextColor={postBg && selectedImages.length === 0 && !selectedVideo ? "rgba(255,255,255,0.75)" : "#65676B"}
+                value={postText}
+                onChangeText={setPostText}
+                multiline
+                autoFocus
+              />
+            </View>
+
+            {mentionSuggestions.length > 0 ? (
+              <View style={[styles.mentionBox, { marginHorizontal: 14 }]}>
+                {mentionSuggestions.map((m) => (
+                  <TouchableOpacity key={m.id} style={styles.mentionRow} onPress={() => pickMention(m)}>
+                    <Avatar name={m.name} size={28} uri={m.avatar_url} />
+                    <Text style={styles.mentionText}>{m.name}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            ) : null}
+
+            {selectedImages.length === 0 && !selectedVideo ? (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.pmColors}>
+                {[null, ...STORY_BGS].map((c, i) => (
+                  <TouchableOpacity
+                    key={String(c) + i}
+                    onPress={() => setPostBg(c)}
+                    style={[styles.pmDot, { backgroundColor: c || "#fff" }, postBg === c && styles.pmDotOn]}
+                  >
+                    {!c ? <Text style={{ fontWeight: "bold", color: "#65676B" }}>Aa</Text> : null}
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
+            ) : null}
+
+            {selectedImages.length > 0 ? (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.pmThumbs}>
+                {selectedImages.map((a, i) => (
+                  <View key={a.uri + i} style={styles.pmThumb}>
+                    <Image source={{ uri: a.uri }} style={{ width: "100%", height: "100%" }} resizeMode="cover" />
+                    <TouchableOpacity
+                      style={styles.pmThumbX}
+                      onPress={() => setSelectedImages((prev) => prev.filter((_, j) => j !== i))}
+                    >
+                      <Ionicons name="close" size={16} color="#fff" />
+                    </TouchableOpacity>
+                  </View>
+                ))}
+                {selectedImages.length < 10 ? (
+                  <TouchableOpacity style={[styles.pmThumb, styles.pmThumbAdd]} onPress={pickImage}>
+                    <Ionicons name="add" size={34} color={BLUE} />
+                  </TouchableOpacity>
+                ) : null}
+              </ScrollView>
+            ) : null}
+
+            {selectedVideo ? (
+              <View style={[styles.previewBox, { marginHorizontal: 14 }]}>
+                <PostVideo uri={selectedVideo.uri} style={styles.previewVideo} />
+                <TouchableOpacity style={styles.removeImage} onPress={() => setSelectedVideo(null)}>
+                  <Ionicons name="close" size={18} color="#fff" />
+                </TouchableOpacity>
+              </View>
+            ) : null}
+
+            <View style={styles.pmAddBar}>
+              <Text style={styles.pmAddTitle}>Add to your post</Text>
+              <View style={styles.pmAddRow}>
+                <TouchableOpacity onPress={pickImage}><Ionicons name="images" size={26} color="#45BD62" /></TouchableOpacity>
+                <TouchableOpacity onPress={pickVideo}><Ionicons name="videocam" size={27} color="#F3425F" /></TouchableOpacity>
+                <TouchableOpacity onPress={() => setShowFeelings((v) => !v)}><Ionicons name="happy" size={26} color="#F7B125" /></TouchableOpacity>
+              </View>
+            </View>
+
+            {showFeelings ? (
+              <View style={styles.feelBox}>
+                <Text style={styles.settingsHeading}>How are you feeling?</Text>
+                <View style={styles.feelGrid}>
+                  {FEELINGS.map(([emoji, label]) => (
+                    <TouchableOpacity
+                      key={label}
+                      style={[styles.feelItem, postFeeling === emoji + " " + label && styles.feelItemOn]}
+                      onPress={() => { setPostFeeling(emoji + " " + label); setShowFeelings(false); }}
+                    >
+                      <Text style={styles.feelEmoji}>{emoji}</Text>
+                      <Text style={styles.feelLabel}>{label}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+                {postFeeling ? (
+                  <TouchableOpacity style={styles.secondaryBtn} onPress={() => { setPostFeeling(null); setShowFeelings(false); }}>
+                    <Text style={styles.secondaryBtnText}>Remove feeling</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+            ) : null}
+          </ScrollView>
+        </View>
+      ) : null}
+
+      {/* WHO REACTED */}
+      {reactList ? (
+        <View style={[styles.mmOverlay, { zIndex: 200 }]}>
+          <Pressable style={styles.mmBackdrop} onPress={() => setReactList(null)} />
+          <View style={[styles.mmCard, { maxHeight: "70%", padding: 14 }]}>
+            <Text style={styles.sectionTitle}>Reactions</Text>
+            <ScrollView>
+              {likeRows.filter((r) => String(r.post_id) === String(reactList)).map((r) => {
+                const u = profileMap[r.user_id] || { name: "ShakilHub User" };
+                const emoji = REACTIONS.find((x) => x.key === (r.reaction || "like"))?.emoji || "👍";
+                return (
+                  <TouchableOpacity
+                    key={r.user_id}
+                    style={styles.personRow}
+                    onPress={() => { setReactList(null); openProfile(r.user_id); }}
+                  >
+                    <Avatar name={u.name} size={44} uri={u.avatar_url} online={isOnline(r.user_id)} />
+                    <View style={styles.personInfo}>
+                      <Text style={styles.personName}>{r.user_id === me ? "You" : u.name}</Text>
+                    </View>
+                    <Text style={{ fontSize: 26 }}>{emoji}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </View>
+        </View>
+      ) : null}
+
+      {/* PHOTO VIEWER */}
+      {photoViewer ? (
+        <View style={[styles.overlay, { zIndex: 260 }]}>
+          <View style={styles.pvInner}>
+            <Image
+              source={{ uri: photoViewer.list[photoViewer.index] }}
+              style={styles.sFill}
+              resizeMode="contain"
+            />
+            <View style={styles.pvTop}>
+              <TouchableOpacity onPress={() => setPhotoViewer(null)}>
+                <Ionicons name="close" size={30} color="#fff" />
+              </TouchableOpacity>
+              <Text style={styles.pvCount}>{photoViewer.index + 1} / {photoViewer.list.length}</Text>
+            </View>
+            {photoViewer.list.length > 1 ? (
+              <>
+                <TouchableOpacity
+                  style={[styles.pvArrow, { left: 8 }]}
+                  onPress={() => setPhotoViewer((v) => ({ ...v, index: (v.index - 1 + v.list.length) % v.list.length }))}
+                >
+                  <Ionicons name="chevron-back" size={30} color="#fff" />
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.pvArrow, { right: 8 }]}
+                  onPress={() => setPhotoViewer((v) => ({ ...v, index: (v.index + 1) % v.list.length }))}
+                >
+                  <Ionicons name="chevron-forward" size={30} color="#fff" />
+                </TouchableOpacity>
+              </>
+            ) : null}
+          </View>
         </View>
       ) : null}
 
@@ -5850,6 +6340,61 @@ const styles = StyleSheet.create({
   settingsHeading: { fontSize: 17, fontWeight: "bold", color: "#050505", marginBottom: 10 },
   settingsInput: { backgroundColor: "#F0F2F5", borderRadius: 9, paddingHorizontal: 14, paddingVertical: 12, fontSize: 15, color: "#050505", marginBottom: 10, ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
   primaryBtnWide: { backgroundColor: BLUE, paddingVertical: 11, borderRadius: 8, alignItems: "center" },
+
+  // FACEBOOK-STYLE EXTRAS
+  mainRow: { flex: 1, flexDirection: "row" },
+  sideCol: { width: 300, paddingHorizontal: 8, paddingTop: 8 },
+  sideItem: { flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 9, paddingHorizontal: 8, borderRadius: 8 },
+  sideText: { fontSize: 15, fontWeight: "600", color: "#050505", flexShrink: 1 },
+  sideTitle: { fontSize: 16, fontWeight: "bold", color: "#65676B", paddingHorizontal: 8, paddingVertical: 8 },
+  composerPill: { flex: 1, marginLeft: 10, backgroundColor: "#F0F2F5", borderRadius: 22, paddingVertical: 11, paddingHorizontal: 16 },
+  composerPillText: { color: "#65676B", fontSize: 16 },
+  pmHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, backgroundColor: "#fff", paddingHorizontal: 14, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: "#E4E6EB" },
+  pmTitle: { flex: 1, fontSize: 19, fontWeight: "bold", color: "#050505" },
+  pmPostBtn: { backgroundColor: BLUE, paddingVertical: 8, paddingHorizontal: 18, borderRadius: 7, minWidth: 70, alignItems: "center" },
+  pmUserRow: { flexDirection: "row", alignItems: "center", padding: 14, backgroundColor: "#fff" },
+  pmBgBox: { minHeight: 260, alignItems: "center", justifyContent: "center", marginHorizontal: 0 },
+  pmInput: { backgroundColor: "#fff", fontSize: 20, color: "#050505", minHeight: 120, paddingHorizontal: 14, paddingVertical: 8, textAlignVertical: "top", ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
+  pmInputBg: { backgroundColor: "transparent", color: "#fff", fontSize: 30, fontWeight: "bold", textAlign: "center", width: "100%", minHeight: 200 },
+  pmColors: { backgroundColor: "#fff", paddingVertical: 10, paddingHorizontal: 12 },
+  pmDot: { width: 36, height: 36, borderRadius: 10, marginRight: 8, borderWidth: 2, borderColor: "#E4E6EB", alignItems: "center", justifyContent: "center" },
+  pmDotOn: { borderColor: BLUE },
+  pmThumbs: { backgroundColor: "#fff", paddingVertical: 10, paddingHorizontal: 12 },
+  pmThumb: { width: 110, height: 110, borderRadius: 10, overflow: "hidden", marginRight: 8, backgroundColor: "#E4E6EB" },
+  pmThumbAdd: { alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: "#CED0D4", backgroundColor: "#F0F2F5" },
+  pmThumbX: { position: "absolute", top: 6, right: 6, width: 24, height: 24, borderRadius: 12, backgroundColor: "rgba(0,0,0,0.65)", alignItems: "center", justifyContent: "center" },
+  pmAddBar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: "#fff", marginTop: 8, marginHorizontal: 14, borderWidth: 1, borderColor: "#E4E6EB", borderRadius: 10, paddingHorizontal: 14, paddingVertical: 12 },
+  pmAddTitle: { fontSize: 15, fontWeight: "600", color: "#050505" },
+  pmAddRow: { flexDirection: "row", alignItems: "center", gap: 18 },
+  feelBox: { backgroundColor: "#fff", marginTop: 8, padding: 14 },
+  feelGrid: { flexDirection: "row", flexWrap: "wrap", marginBottom: 10 },
+  feelItem: { width: "33.33%", alignItems: "center", paddingVertical: 12, borderRadius: 10 },
+  feelItemOn: { backgroundColor: "#E7F3FF" },
+  feelEmoji: { fontSize: 32 },
+  feelLabel: { fontSize: 13, color: "#050505", marginTop: 4, fontWeight: "600" },
+  bgPost: { minHeight: 260, alignItems: "center", justifyContent: "center", padding: 24, marginTop: 8 },
+  bgPostText: { color: "#fff", fontSize: 28, fontWeight: "bold", textAlign: "center" },
+  seeMore: { color: "#65676B", fontWeight: "bold", paddingHorizontal: 14, marginTop: -6, marginBottom: 10 },
+  imgGrid: { width: "100%", marginTop: 4, backgroundColor: "#fff" },
+  moreOverlay: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(0,0,0,0.55)", alignItems: "center", justifyContent: "center" },
+  moreText: { color: "#fff", fontSize: 30, fontWeight: "bold" },
+  pvInner: { flex: 1, width: "100%" },
+  pvTop: { position: "absolute", top: 0, left: 0, right: 0, flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 14, zIndex: 5 },
+  pvCount: { color: "#fff", fontSize: 15, fontWeight: "600" },
+  pvArrow: { position: "absolute", top: "45%", width: 46, height: 46, borderRadius: 23, backgroundColor: "rgba(0,0,0,0.5)", alignItems: "center", justifyContent: "center", zIndex: 5 },
+  ptabs: { flexDirection: "row", backgroundColor: "#fff", marginTop: 8, borderBottomWidth: 1, borderBottomColor: "#E4E6EB" },
+  ptab: { flex: 1, alignItems: "center", paddingVertical: 12, borderBottomWidth: 3, borderBottomColor: "transparent" },
+  ptabOn: { borderBottomColor: BLUE },
+  ptabText: { fontSize: 14, fontWeight: "bold", color: "#65676B" },
+  photoGrid: { flexDirection: "row", flexWrap: "wrap", backgroundColor: "#fff", padding: 1 },
+  photoCell: { width: "33.333%", aspectRatio: 1, padding: 1 },
+  memCard: { flexDirection: "row", alignItems: "center", backgroundColor: "#fff", padding: 14, marginBottom: 8, borderRadius: Platform.OS === "web" ? 8 : 0 },
+  memTitle: { fontSize: 16, fontWeight: "bold", color: "#050505" },
+  memSub: { fontSize: 13, color: "#65676B", marginTop: 2 },
+  sugWrap: { backgroundColor: "#fff", paddingTop: 12, paddingBottom: 14, paddingHorizontal: 12, marginBottom: 8, borderRadius: Platform.OS === "web" ? 8 : 0 },
+  sugCard: { width: 140, borderWidth: 1, borderColor: "#E4E6EB", borderRadius: 12, padding: 10, marginRight: 10, alignItems: "stretch", gap: 8 },
+  sugName: { fontSize: 14, fontWeight: "bold", color: "#050505", marginTop: 8, maxWidth: 120 },
+  notifRowNew: { backgroundColor: "#E7F3FF", borderRadius: 8, paddingHorizontal: 6 },
 
   // MESSENGER HOME
   mHeader: { height: 60, flexDirection: "row", alignItems: "center", paddingHorizontal: 8, gap: 6 },
