@@ -443,6 +443,54 @@ function StoryVideo({ uri }) {
   return <VideoView player={player} style={{ width: "100%", height: "100%" }} contentFit="contain" nativeControls={false} />;
 }
 
+// PRIVATE CHAT MEDIA
+// chat photos / videos / voice / files go to a private bucket and are shown through short-lived signed links.
+// older messages that already have a normal https link keep working.
+const CHAT_BUCKET = "chat-media";
+const signedCache = {};
+async function signChatUrl(url) {
+  if (!url || !url.startsWith("chat:")) return url;
+  const path = url.slice(5);
+  const c = signedCache[path];
+  if (c && c.exp > Date.now()) return c.url;
+  const { data, error } = await supabase.storage.from(CHAT_BUCKET).createSignedUrl(path, 3600);
+  if (error || !data) return null;
+  signedCache[path] = { url: data.signedUrl, exp: Date.now() + 3300 * 1000 };
+  return data.signedUrl;
+}
+function useChatUrl(url) {
+  const [u, setU] = useState(() =>
+    url && url.startsWith("chat:") ? (signedCache[url.slice(5)] ? signedCache[url.slice(5)].url : null) : url || null
+  );
+  useEffect(() => {
+    let alive = true;
+    if (!url) { setU(null); return; }
+    if (!url.startsWith("chat:")) { setU(url); return; }
+    signChatUrl(url).then((x) => { if (alive) setU(x); });
+    return () => { alive = false; };
+  }, [url]);
+  return u;
+}
+function ChatMediaLoading({ style }) {
+  return (
+    <View style={[style, { alignItems: "center", justifyContent: "center", backgroundColor: "#E4E6EB" }]}>
+      <ActivityIndicator color={BLUE} />
+    </View>
+  );
+}
+function ChatImage({ url, style }) {
+  const u = useChatUrl(url);
+  return u ? <Image source={{ uri: u }} style={style} resizeMode="cover" /> : <ChatMediaLoading style={style} />;
+}
+function ChatVideo({ url, style }) {
+  const u = useChatUrl(url);
+  return u ? <PostVideo uri={u} style={style} /> : <ChatMediaLoading style={style} />;
+}
+function ChatVoice({ url, mine }) {
+  const u = useChatUrl(url);
+  return u ? <VoiceBubble uri={u} mine={mine} /> : <ActivityIndicator color={BLUE} />;
+}
+
 export default function App() {
   const [session, setSession] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -616,6 +664,12 @@ export default function App() {
   const viewLogged = useRef({});
 
   const chatUserRef = useRef(null);
+  const pendingStats = useRef(new Set());
+  const statsLoaded = useRef(new Set());
+  const needStats = (id) => {
+    const k = String(id);
+    if (!statsLoaded.current.has(k)) pendingStats.current.add(k);
+  };
   const chatScrollRef = useRef(null);
 
   const me = session?.user?.id;
@@ -735,6 +789,30 @@ export default function App() {
     };
   }, [me]);
 
+  // LINKS: https://site/?post=ID and https://site/?u=USERID
+  const [deepLink, setDeepLink] = useState(() => {
+    try {
+      if (Platform.OS === "web" && typeof window !== "undefined") {
+        const q = new URLSearchParams(window.location.search);
+        if (q.get("post")) return { type: "post", id: q.get("post") };
+        if (q.get("u")) return { type: "user", id: q.get("u") };
+      }
+    } catch (e) {}
+    return null;
+  });
+  const [deepPostId, setDeepPostId] = useState(null);
+  const clearUrl = () => {
+    try {
+      if (Platform.OS === "web" && typeof window !== "undefined") window.history.replaceState({}, "", window.location.pathname);
+    } catch (e) {}
+  };
+  useEffect(() => {
+    if (!me || !deepLink || postsLoading || posts.length === 0) return;
+    if (deepLink.type === "user") { openProfile(deepLink.id); clearUrl(); }
+    else setDeepPostId(deepLink.id);
+    setDeepLink(null);
+  }, [me, deepLink, postsLoading, posts.length]);
+
   // NOTIFICATIONS: unread badge (everything newer than the last time the tab was closed)
   const markNotifSeen = () => {
     const t = Date.now();
@@ -753,6 +831,14 @@ export default function App() {
     const t = setInterval(() => { fetchNotifications(); }, 60000);
     return () => clearInterval(t);
   }, [me, posts.length, profiles.length]);
+
+  // load likes/comments for the posts that were just drawn on screen
+  useEffect(() => {
+    if (!pendingStats.current.size) return;
+    const ids = Array.from(pendingStats.current);
+    pendingStats.current.clear();
+    ensureStats(ids);
+  });
 
   // after a story that was opened from Messenger ends, go back to Messenger
   useEffect(() => {
@@ -790,7 +876,8 @@ export default function App() {
   // LOAD DATA + REALTIME MESSAGES AFTER LOGIN
   useEffect(() => {
     if (!me) {
-      setPosts([]); setLikes({}); setLikeCounts({}); setCommentCounts({});
+      setPosts([]); setLikes({}); setLikeCounts({}); setCommentCounts({}); setReactionStats({}); setLikeRows([]);
+      statsLoaded.current = new Set(); pendingStats.current = new Set();
       setProfiles([]); setAllMessages([]); setNotifications([]);
       setChatUser(null); setShowMessenger(false); setViewUserId(null); setFollows([]); setStories([]); setViewer(null); setSaved([]); setBlocks([]); setFriendReqs([]);
       return;
@@ -963,6 +1050,54 @@ export default function App() {
   const lastMineId = lastMineMsg ? lastMineMsg.id : null;
 
   // ---------- DATA LOADERS ----------
+  // likes + comment counts for just the posts that are shown (50 at a time), instead of every like/comment in the app
+  const ensureStats = async (idsIn) => {
+    const ids = idsIn.filter((id) => !statsLoaded.current.has(String(id)));
+    if (!ids.length || !me) return;
+    ids.forEach((id) => statsLoaded.current.add(String(id)));
+
+    for (let i = 0; i < ids.length; i += 50) {
+      const chunk = ids.slice(i, i + 50);
+      const [lk, cm] = await Promise.all([
+        supabase.from("likes").select("post_id,user_id,reaction").in("post_id", chunk),
+        supabase.from("comments").select("post_id").in("post_id", chunk),
+      ]);
+      if (lk.error || cm.error) {
+        chunk.forEach((id) => statsLoaded.current.delete(String(id)));
+        console.log("Stats load error:", (lk.error || cm.error).message);
+        continue;
+      }
+      const idSet = new Set(chunk.map(String));
+      const rows = (lk.data || []).map((r) => ({ post_id: r.post_id, user_id: r.user_id, reaction: r.reaction || "like" }));
+
+      setLikes((prev) => {
+        const n = { ...prev };
+        chunk.forEach((id) => { delete n[id]; });
+        rows.forEach((r) => { if (r.user_id === me) n[r.post_id] = r.reaction; });
+        return n;
+      });
+      setLikeCounts((prev) => {
+        const n = { ...prev };
+        chunk.forEach((id) => { n[id] = 0; });
+        rows.forEach((r) => { n[r.post_id] = (n[r.post_id] || 0) + 1; });
+        return n;
+      });
+      setReactionStats((prev) => {
+        const n = { ...prev };
+        chunk.forEach((id) => { n[id] = {}; });
+        rows.forEach((r) => { n[r.post_id][r.reaction] = (n[r.post_id][r.reaction] || 0) + 1; });
+        return n;
+      });
+      setLikeRows((prev) => [...prev.filter((r) => !idSet.has(String(r.post_id))), ...rows]);
+      setCommentCounts((prev) => {
+        const n = { ...prev };
+        chunk.forEach((id) => { n[id] = 0; });
+        (cm.data || []).forEach((r) => { n[r.post_id] = (n[r.post_id] || 0) + 1; });
+        return n;
+      });
+    }
+  };
+
   const fetchPosts = async () => {
     setPostsLoading(true);
     try {
@@ -971,32 +1106,7 @@ export default function App() {
       if (postError) throw postError;
       setPosts(postData || []);
 
-      const { data: likeData, error: likeError } = await supabase
-        .from("likes").select("post_id,user_id,reaction");
-      if (likeError) throw likeError;
-
-      const myLikes = {};
-      const counts = {};
-      const stats = {};
-      (likeData || []).forEach((item) => {
-        const reaction = item.reaction || "like";
-        counts[item.post_id] = (counts[item.post_id] || 0) + 1;
-        if (!stats[item.post_id]) stats[item.post_id] = {};
-        stats[item.post_id][reaction] = (stats[item.post_id][reaction] || 0) + 1;
-        if (item.user_id === me) myLikes[item.post_id] = reaction;
-      });
-      setLikes(myLikes);
-      setLikeCounts(counts);
-      setReactionStats(stats);
-      setLikeRows((likeData || []).map((r) => ({ post_id: r.post_id, user_id: r.user_id, reaction: r.reaction || "like" })));
-
-      const { data: commentData, error: commentError } = await supabase.from("comments").select("post_id");
-      if (commentError) throw commentError;
-      const commentTotal = {};
-      (commentData || []).forEach((item) => {
-        commentTotal[item.post_id] = (commentTotal[item.post_id] || 0) + 1;
-      });
-      setCommentCounts(commentTotal);
+      statsLoaded.current = new Set(); // likes/comments are (re)loaded only for posts that are on screen
     } catch (error) {
       showMessage("Feed load হয়নি: " + error.message, "error");
     } finally {
@@ -1301,6 +1411,30 @@ export default function App() {
       }
     } catch (error) {
       showMessage("Video নির্বাচন করা যায়নি: " + error.message, "error");
+    }
+  };
+
+  const uploadChatMedia = async (asset, type, folder) => {
+    try {
+      const response = await fetch(asset.uri);
+      const arrayBuffer = await response.arrayBuffer();
+      const defaultMime = type === "video" ? "video/mp4" : type === "audio" ? "audio/mp4" : type === "image" ? "image/jpeg" : "application/octet-stream";
+      const mime = asset.mimeType || defaultMime;
+      const extension =
+        (asset.fileName && asset.fileName.split(".").pop().toLowerCase()) ||
+        (mime.split("/")[1] || "bin").split(";")[0];
+      const filePath = `${me}/${folder}/${Date.now()}.${extension}`;
+      const { error } = await supabase.storage
+        .from(CHAT_BUCKET)
+        .upload(filePath, arrayBuffer, { contentType: mime, upsert: false });
+      if (error) throw error;
+      return "chat:" + filePath;
+    } catch (e) {
+      if (/bucket|not found/i.test(e.message || "")) {
+        showMessage("চ্যাটের প্রাইভেট স্টোরেজ এখনো সেট করা নেই, তাই ফাইলটা পাবলিক বাকেটে গেছে। SQL চালিয়ে chat-media বাকেট বানাও।", "error");
+        return uploadMedia(asset, type);
+      }
+      throw e;
     }
   };
 
@@ -2528,7 +2662,7 @@ export default function App() {
       }
       setGroupSending(true);
       const type = a.type === "video" ? "video" : "image";
-      const url = await uploadMedia(a, type);
+      const url = await uploadChatMedia(a, type, groupChat);
       await sendGroupMsg({ media_url: url, media_type: type });
     } catch (error) {
       showMessage("পাঠানো যায়নি: " + error.message, "error");
@@ -2700,7 +2834,7 @@ export default function App() {
       const a = res.assets[0];
       if (a.size && a.size > 25 * 1024 * 1024) { showMessage("ফাইল ২৫MB এর বেশি হতে পারবে না", "error"); return; }
       setSendingMedia(true);
-      const url = await uploadMedia({ uri: a.uri, mimeType: a.mimeType || "application/octet-stream", fileName: a.name }, "file");
+      const url = await uploadChatMedia({ uri: a.uri, mimeType: a.mimeType || "application/octet-stream", fileName: a.name }, "file", chatUser.id);
       await insertMessage({ content: a.name || "file", media_url: url, media_type: "file" });
       setShowEmoji(false);
     } catch (e) {
@@ -2715,11 +2849,20 @@ export default function App() {
     if (!m) return;
     setForwardMsg(null);
     try {
+      let mediaUrl = m.media_url || null;
+      if (mediaUrl && mediaUrl.startsWith("chat:")) {
+        const oldPath = mediaUrl.slice(5);
+        const ext = oldPath.split(".").pop();
+        const newPath = `${me}/${peer.id}/${Date.now()}.${ext}`;
+        const { error: copyError } = await supabase.storage.from(CHAT_BUCKET).copy(oldPath, newPath);
+        if (copyError) throw copyError;
+        mediaUrl = "chat:" + newPath;
+      }
       const { data, error } = await supabase
         .from("messages")
         .insert({
           sender_id: me, receiver_id: peer.id, read: false, forwarded: true,
-          content: m.content || "", media_url: m.media_url || null, media_type: m.media_type || null,
+          content: m.content || "", media_url: mediaUrl, media_type: m.media_type || null,
         })
         .select()
         .single();
@@ -2779,7 +2922,7 @@ export default function App() {
 
       setSendingMedia(true);
       const type = a.type === "video" ? "video" : "image";
-      const url = await uploadMedia(a, type);
+      const url = await uploadChatMedia(a, type, chatUser.id);
       await insertMessage({ media_url: url, media_type: type });
     } catch (error) {
       showMessage("পাঠানো যায়নি: " + error.message, "error");
@@ -2812,7 +2955,7 @@ export default function App() {
 
       setSendingMedia(true);
       const asset = { uri, mimeType: Platform.OS === "web" ? "audio/webm" : "audio/mp4" };
-      const url = await uploadMedia(asset, "audio");
+      const url = await uploadChatMedia(asset, "audio", chatUser.id);
       await insertMessage({ media_url: url, media_type: "audio" });
     } catch (error) {
       showMessage("Voice পাঠানো যায়নি: " + error.message, "error");
@@ -2872,6 +3015,23 @@ export default function App() {
 
   const formatClock = (date) =>
     new Date(date).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+  const siteOrigin = () =>
+    Platform.OS === "web" && typeof window !== "undefined" ? window.location.origin : "https://shakilhub.vercel.app";
+  const copyText = async (text, okMsg) => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+        showMessage(okMsg, "success");
+        return;
+      }
+      throw new Error("no clipboard");
+    } catch (e) {
+      showMessage(text);
+    }
+  };
+  const copyPostLink = (post) => { setMenuPostId(null); copyText(siteOrigin() + "/?post=" + post.id, "লিংক কপি হয়েছে!"); };
+  const copyProfileLink = (uid) => copyText(siteOrigin() + "/?u=" + uid, "প্রোফাইল লিংক কপি হয়েছে!");
 
   const listTime = (date) => {
     const d = new Date(date);
@@ -2936,6 +3096,7 @@ export default function App() {
 
   // ---------- POST CARD ----------
   const renderPost = (post) => {
+    needStats(post.id);
     const myReaction = REACTIONS.find((r) => r.key === likes[post.id]);
     const mine = post.user_id === me;
     const topReactions = Object.entries(reactionStats[post.id] || {})
@@ -3039,6 +3200,10 @@ export default function App() {
             <TouchableOpacity style={styles.pmRow} onPress={() => toggleSave(post)}>
               <Ionicons name={isSaved ? "bookmark" : "bookmark-outline"} size={20} color="#050505" />
               <Text style={styles.pmText}>{isSaved ? "Unsave post" : "Save post"}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.pmRow} onPress={() => copyPostLink(post)}>
+              <Ionicons name="link-outline" size={20} color="#050505" />
+              <Text style={styles.pmText}>Copy link</Text>
             </TouchableOpacity>
 
             {mine ? (
@@ -3417,6 +3582,10 @@ export default function App() {
             {list.length} {list.length === 1 ? "post" : "posts"}
           </Text>
           {isMe ? <Text style={styles.profileEmail}>{session.user.user_metadata?.phone || session.user.email}</Text> : null}
+
+          <TouchableOpacity onPress={() => copyProfileLink(uid)} style={{ marginTop: 8 }}>
+            <Text style={{ color: BLUE, fontWeight: "bold", fontSize: 13 }}>🔗 Copy profile link</Text>
+          </TouchableOpacity>
 
           {!isMe ? (
             <View style={[styles.personButtons, { alignSelf: "stretch", marginTop: 12 }]}>
@@ -3853,9 +4022,9 @@ export default function App() {
                   <View style={[styles.bubble, mine ? styles.bubbleMine : styles.bubbleTheirs, sticker && { backgroundColor: "transparent" }]}>
                     {!mine ? <Text style={styles.grpName}>{who?.name || "ShakilHub User"}</Text> : null}
                     {m.media_type === "image" ? (
-                      <Image source={{ uri: m.media_url }} style={styles.chatImage} resizeMode="cover" />
+                      <ChatImage url={m.media_url} style={styles.chatImage} />
                     ) : null}
-                    {m.media_type === "video" ? <PostVideo uri={m.media_url} style={styles.chatVideo} /> : null}
+                    {m.media_type === "video" ? <ChatVideo url={m.media_url} style={styles.chatVideo} /> : null}
                     {sticker ? (
                       <Text style={{ fontSize: 56 }}>{m.content}</Text>
                     ) : m.content ? (
@@ -4041,10 +4210,10 @@ export default function App() {
                       ) : null}
 
                       {m.media_type === "image" ? (
-                        <Image source={{ uri: m.media_url }} style={styles.chatImage} resizeMode="cover" />
+                        <ChatImage url={m.media_url} style={styles.chatImage} />
                       ) : null}
-                      {m.media_type === "video" ? <PostVideo uri={m.media_url} style={styles.chatVideo} /> : null}
-                      {m.media_type === "audio" ? <VoiceBubble uri={m.media_url} mine={mine} /> : null}
+                      {m.media_type === "video" ? <ChatVideo url={m.media_url} style={styles.chatVideo} /> : null}
+                      {m.media_type === "audio" ? <ChatVoice url={m.media_url} mine={mine} /> : null}
                       {isSticker ? <Text style={styles.stickerText}>{m.content}</Text> : null}
                       {m.media_type === "location" ? (
                         <TouchableOpacity onPress={() => Linking.openURL("https://www.google.com/maps?q=" + m.content)}>
@@ -4053,7 +4222,14 @@ export default function App() {
                         </TouchableOpacity>
                       ) : null}
                       {m.media_type === "file" ? (
-                        <TouchableOpacity style={styles.fileCard} onPress={() => Linking.openURL(m.media_url)}>
+                        <TouchableOpacity
+                          style={styles.fileCard}
+                          onPress={async () => {
+                            const u = await signChatUrl(m.media_url);
+                            if (u) Linking.openURL(u);
+                            else showMessage("ফাইল খোলা যায়নি", "error");
+                          }}
+                        >
                           <Ionicons name="document" size={26} color={mine ? "#fff" : BLUE} />
                           <View style={{ flex: 1 }}>
                             <Text style={[styles.bubbleText, mine && styles.bubbleTextMine]} numberOfLines={2}>{m.content}</Text>
@@ -5000,6 +5176,7 @@ export default function App() {
             onScroll={(e) => setReelIdx(Math.round(e.nativeEvent.contentOffset.y / reelH))}
           >
             {videoPosts.map((p, i) => {
+              needStats(p.id);
               const name = profileMap[p.user_id]?.name || p.user_name || "ShakilHub User";
               const my = REACTIONS.find((r) => r.key === likes[p.id]);
               return (
@@ -5047,7 +5224,16 @@ export default function App() {
 
   // ---------- MAIN APP ----------
   const videoPosts = visiblePosts.filter((p) => !!p.video_url);
-  const feedPosts = visiblePosts.slice(0, feedCount);
+  // friends-first feed: posts from me, friends and people I follow get a 36 hour head start
+  const closeIds = new Set([
+    ...friendReqs
+      .filter((x) => x.status === "accepted" && (x.sender_id === me || x.receiver_id === me))
+      .map((x) => (x.sender_id === me ? x.receiver_id : x.sender_id)),
+    ...follows.filter((f) => f.follower_id === me).map((f) => f.following_id),
+    me,
+  ]);
+  const rankScore = (p) => new Date(p.created_at).getTime() + (closeIds.has(p.user_id) ? 36 * 3600 * 1000 : 0);
+  const feedPosts = [...visiblePosts].sort((a, b) => rankScore(b) - rankScore(a)).slice(0, feedCount);
   const today = new Date();
   const memories = visiblePosts.filter((p) => {
     if (p.user_id !== me) return false;
@@ -5859,6 +6045,27 @@ export default function App() {
               </>
             ) : null}
           </View>
+        </View>
+      ) : null}
+
+      {/* OPEN A POST FROM A LINK */}
+      {deepPostId ? (
+        <View style={styles.srOverlay}>
+          <View style={styles.srHeader}>
+            <TouchableOpacity onPress={() => { setDeepPostId(null); clearUrl(); }}>
+              <Ionicons name="arrow-back" size={24} color={BLUE} />
+            </TouchableOpacity>
+            <Text style={styles.pmTitle}>Post</Text>
+          </View>
+          <ScrollView contentContainerStyle={styles.feedContent}>
+            {postById(deepPostId) && canSee(postById(deepPostId)) ? (
+              renderPost(postById(deepPostId))
+            ) : (
+              <View style={styles.emptyFeed}>
+                <Text style={styles.emptyText}>এই Post টি পাওয়া যাচ্ছে না, অথবা তুমি এটা দেখতে পারবে না।</Text>
+              </View>
+            )}
+          </ScrollView>
         </View>
       ) : null}
 
