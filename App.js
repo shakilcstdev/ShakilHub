@@ -160,7 +160,7 @@ function PostImage({ uri }) {
 }
 
 // POST IMAGES: Facebook-style photo grid (1 to 5+ photos)
-function PostImages({ list, onOpen }) {
+function PostImages({ list, onOpen, layout }) {
   const [w, setW] = useState(0);
   const n = list.length;
   if (n === 1) {
@@ -185,7 +185,35 @@ function PostImages({ list, onOpen }) {
   if (w) {
     const half = (w - GAP) / 2;
     const third = (w - GAP * 2) / 3;
-    if (n === 2) {
+    if (layout === "columns" && n >= 2) {
+      const shown = Math.min(n, 6);
+      const colOf = (start) => {
+        const idx = [];
+        for (let i = start; i < shown; i += 2) idx.push(i);
+        return idx;
+      };
+      const hOf = (i) => half * (Math.floor(i / 2) % 2 === 0 ? 1.25 : 0.8);
+      body = (
+        <View style={{ flexDirection: "row", gap: GAP }}>
+          {[0, 1].map((c) => (
+            <View key={c} style={{ gap: GAP }}>
+              {colOf(c).map((i) => cell(i, half, hOf(i), i === 5 && n > 6 ? n - 6 : 0))}
+            </View>
+          ))}
+        </View>
+      );
+    } else if (layout === "frame" && n >= 2) {
+      const thumbs = [1, 2, 3, 4].filter((i) => i < n);
+      const tw = (w - GAP * (thumbs.length - 1)) / thumbs.length;
+      body = (
+        <View style={{ gap: GAP }}>
+          {cell(0, w, w * 0.75)}
+          <View style={{ flexDirection: "row", gap: GAP }}>
+            {thumbs.map((i) => cell(i, tw, tw, i === 4 && n > 5 ? n - 5 : 0))}
+          </View>
+        </View>
+      );
+    } else if (n === 2) {
       body = <View style={{ flexDirection: "row", gap: GAP }}>{cell(0, half, half)}{cell(1, half, half)}</View>;
     } else if (n === 3) {
       body = (
@@ -582,6 +610,85 @@ export default function App() {
   const [reactList, setReactList] = useState(null);
   const [expandedText, setExpandedText] = useState({});
   const [profileTab, setProfileTab] = useState("posts");
+  const [showCreateMenu, setShowCreateMenu] = useState(false);
+  const [postLocation, setPostLocation] = useState("");
+  const [showLocation, setShowLocation] = useState(false);
+  const [postLayout, setPostLayout] = useState("classic"); // classic | columns | frame
+  const [dashRange, setDashRange] = useState("30"); // today | 7 | 30
+  const [dashViews, setDashViews] = useState({}); // post_id -> unique viewers
+  const [dashViewsOk, setDashViewsOk] = useState(true);
+  const [highlights, setHighlights] = useState([]);
+  const [showHlNew, setShowHlNew] = useState(false);
+  const [hlTitle, setHlTitle] = useState("");
+  const [hlSel, setHlSel] = useState({});
+  const [hlViewer, setHlViewer] = useState(null); // { hl, index }
+  const pendingViews = useRef(new Set());
+  const viewsLogged = useRef(new Set());
+  const needView = (post) => {
+    if (!me || post.user_id === me) return;
+    const k = String(post.id);
+    if (!viewsLogged.current.has(k)) pendingViews.current.add(k);
+  };
+
+  const fetchDashViews = async () => {
+    const ids = posts.filter((x) => x.user_id === me).map((x) => String(x.id));
+    if (!ids.length) { setDashViews({}); setDashViewsOk(true); return; }
+    const out = {};
+    let ok = true;
+    for (let i = 0; i < ids.length; i += 50) {
+      const { data, error } = await supabase.from("post_views").select("post_id").in("post_id", ids.slice(i, i + 50));
+      if (error) { ok = false; break; }
+      (data || []).forEach((r) => { out[r.post_id] = (out[r.post_id] || 0) + 1; });
+    }
+    setDashViewsOk(ok);
+    setDashViews(out);
+  };
+
+  const fetchHighlights = async () => {
+    const { data, error } = await supabase.from("highlights").select("*").order("created_at", { ascending: true });
+    if (error) { console.log("Highlights load error:", error.message); return; }
+    setHighlights(data || []);
+  };
+
+  const createHighlight = async () => {
+    const chosen = stories.filter((st) => st.user_id === me && hlSel[st.id]);
+    if (!chosen.length) { showMessage("কমপক্ষে একটি Story বেছে নাও", "error"); return; }
+    const items = chosen.map((st) => ({
+      image_url: st.image_url || null, video_url: st.video_url || null,
+      text_content: st.text_content || null, bg_color: st.bg_color || null,
+    }));
+    const cover = chosen.find((st) => st.image_url);
+    const { data, error } = await supabase
+      .from("highlights")
+      .insert({ user_id: me, title: hlTitle.trim() || "Highlights", cover_url: cover ? cover.image_url : null, items })
+      .select()
+      .single();
+    if (error) { showMessage("Highlight বানানো যায়নি: " + error.message, "error"); return; }
+    setHighlights((prev) => [...prev, data]);
+    setShowHlNew(false);
+    setHlTitle("");
+    setHlSel({});
+    showMessage("Highlight তৈরি হয়েছে!", "success");
+  };
+
+  const deleteHighlight = async (id) => {
+    setHlViewer(null);
+    const { error } = await supabase.from("highlights").delete().eq("id", id).eq("user_id", me);
+    if (error) { showMessage("Highlight মুছা যায়নি: " + error.message, "error"); return; }
+    setHighlights((prev) => prev.filter((h) => h.id !== id));
+  };
+  const [hiddenPosts, setHiddenPosts] = useState(() => {
+    try {
+      return Platform.OS === "web" && typeof localStorage !== "undefined" ? JSON.parse(localStorage.getItem("sh_hidden") || "{}") : {};
+    } catch (e) { return {}; }
+  });
+  const hidePost = (id) => {
+    setHiddenPosts((prev) => {
+      const n = { ...prev, [id]: true };
+      try { if (Platform.OS === "web" && typeof localStorage !== "undefined") localStorage.setItem("sh_hidden", JSON.stringify(n)); } catch (e) {}
+      return n;
+    });
+  };
   const [notifSeen, setNotifSeen] = useState(() => {
     try {
       return Platform.OS === "web" && typeof localStorage !== "undefined" ? Number(localStorage.getItem("sh_notif_seen") || 0) : 0;
@@ -839,11 +946,39 @@ export default function App() {
 
   // load likes/comments for the posts that were just drawn on screen
   useEffect(() => {
-    if (!pendingStats.current.size) return;
-    const ids = Array.from(pendingStats.current);
-    pendingStats.current.clear();
-    ensureStats(ids);
+    if (pendingStats.current.size) {
+      const ids = Array.from(pendingStats.current);
+      pendingStats.current.clear();
+      ensureStats(ids);
+    }
+    // views: each post is counted once per viewer (the database ignores repeats)
+    if (pendingViews.current.size && me) {
+      const ids = Array.from(pendingViews.current);
+      pendingViews.current.clear();
+      ids.forEach((id) => viewsLogged.current.add(id));
+      supabase
+        .from("post_views")
+        .upsert(ids.map((id) => ({ post_id: id, viewer_id: me })), { onConflict: "post_id,viewer_id", ignoreDuplicates: true })
+        .then(({ error }) => { if (error) console.log("Views save error:", error.message); });
+    }
   });
+
+  useEffect(() => {
+    if (menuView === "dashboard" && me) fetchDashViews();
+  }, [menuView, posts.length]);
+
+  // Highlights viewer: moves to the next item every 5 seconds
+  useEffect(() => {
+    if (!hlViewer) return;
+    const t = setTimeout(() => {
+      setHlViewer((v) => {
+        if (!v) return v;
+        if (v.index < v.hl.items.length - 1) return { ...v, index: v.index + 1 };
+        return null;
+      });
+    }, 5000);
+    return () => clearTimeout(t);
+  }, [hlViewer?.hl?.id, hlViewer?.index]);
 
   // after a story that was opened from Messenger ends, go back to Messenger
   useEffect(() => {
@@ -901,6 +1036,7 @@ export default function App() {
     fetchMessages();
     fetchFollows();
     fetchStories();
+    fetchHighlights();
     fetchReactions();
     fetchPrefs();
     fetchExtras();
@@ -1808,6 +1944,9 @@ export default function App() {
     setPollDraft(null);
     setTaggedDraft([]);
     setShowTagPicker(false);
+    setPostLocation("");
+    setShowLocation(false);
+    setPostLayout("classic");
   };
 
   const createPost = async () => {
@@ -1841,6 +1980,8 @@ export default function App() {
           ...(postFeeling ? { feeling: postFeeling } : {}),
           ...(pollOpts ? { poll: { options: pollOpts } } : {}),
           ...(taggedDraft.length ? { tagged: taggedDraft } : {}),
+          ...(postLocation.trim() ? { location: postLocation.trim() } : {}),
+          ...(urls.length > 1 && postLayout !== "classic" ? { photo_layout: postLayout } : {}),
           ...(postBg && !urls.length && !videoUrl && postText.trim() ? { bg_color: postBg } : {}),
         })
         .select()
@@ -3177,6 +3318,8 @@ export default function App() {
 
   const renderPost = (post) => {
     needStats(post.id);
+    if (hiddenPosts[post.id]) return null;
+    needView(post);
     const myReaction = REACTIONS.find((r) => r.key === likes[post.id]);
     const mine = post.user_id === me;
     const topReactions = Object.entries(reactionStats[post.id] || {})
@@ -3194,6 +3337,7 @@ export default function App() {
     const origOk = !!original && canSee(original);
     const isSaved = saved.includes(String(post.id));
     const imgs = postImgsOf(post);
+    const shareCount = posts.filter((x) => x.shared_post_id && String(x.shared_post_id) === String(post.id)).length;
     const longText = !!post.content && post.content.length > 280 && !expandedText[post.id];
     const shownText = longText ? post.content.slice(0, 280).trim() + "…" : post.content;
 
@@ -3257,6 +3401,7 @@ export default function App() {
                 {post.shared_post_id ? <Text style={styles.postSharedTag}> shared a post</Text> : null}
                 {post.feeling ? <Text style={styles.postSharedTag}> is feeling {post.feeling}</Text> : null}
                 {Array.isArray(post.tagged) && post.tagged.length ? <Text style={styles.postSharedTag}> with {post.tagged.map((t) => t.name).join(", ")}</Text> : null}
+                {post.location ? <Text style={styles.postSharedTag}> at 📍 {post.location}</Text> : null}
               </Text>
             </TouchableOpacity>
             <View style={styles.postMetaRow}>
@@ -3268,12 +3413,22 @@ export default function App() {
             </View>
           </View>
 
+          {!mine && !iFollow(post.user_id) ? (
+            <TouchableOpacity onPress={() => toggleFollow(post.user_id)}>
+              <Text style={styles.followInline}>Follow</Text>
+            </TouchableOpacity>
+          ) : null}
           <TouchableOpacity
             style={styles.moreButton}
             onPress={() => setMenuPostId(menuPostId === post.id ? null : post.id)}
           >
             <Ionicons name="ellipsis-horizontal" size={22} color="#65676B" />
           </TouchableOpacity>
+          {!mine ? (
+            <TouchableOpacity style={styles.moreButton} onPress={() => hidePost(post.id)}>
+              <Ionicons name="close" size={24} color="#65676B" />
+            </TouchableOpacity>
+          ) : null}
         </View>
 
         {menuPostId === post.id ? (
@@ -3355,7 +3510,7 @@ export default function App() {
           )
         ) : null}
 
-        {imgs.length ? <PostImages list={imgs} onOpen={(i) => setPhotoViewer({ list: imgs, index: i })} /> : null}
+        {imgs.length ? <PostImages list={imgs} layout={post.photo_layout} onOpen={(i) => setPhotoViewer({ list: imgs, index: i })} /> : null}
         {post.video_url ? <PostVideo uri={post.video_url} style={styles.postVideo} autoSize /> : null}
 
         {post.poll && post.poll.options ? renderPoll(post) : null}
@@ -3427,7 +3582,7 @@ export default function App() {
 
             <TouchableOpacity style={styles.fbAction} onPress={() => { setShareCaption(""); setShareTarget(post); }}>
               <Ionicons name="arrow-redo-outline" size={22} color="#65676B" />
-              <Text style={styles.fbCount}>Share</Text>
+              <Text style={styles.fbCount}>{shareCount > 0 ? shareCount : "Share"}</Text>
             </TouchableOpacity>
           </View>
 
@@ -3534,6 +3689,109 @@ export default function App() {
     );
   };
 
+  const renderDashboard = () => {
+    const days = dashRange === "today" ? 1 : dashRange === "7" ? 7 : 30;
+    const since = Date.now() - days * 86400000;
+    const mineP = posts.filter((x) => x.user_id === me && new Date(x.created_at).getTime() >= since);
+    mineP.forEach((x) => needStats(x.id));
+    const sharesOf = (x) => posts.filter((y) => y.shared_post_id && String(y.shared_post_id) === String(x.id)).length;
+    const eng = (x) => (likeCounts[x.id] || 0) + (commentCounts[x.id] || 0) + sharesOf(x);
+    const reacts = mineP.reduce((a, x) => a + (likeCounts[x.id] || 0), 0);
+    const cmts = mineP.reduce((a, x) => a + (commentCounts[x.id] || 0), 0);
+    const shares = mineP.reduce((a, x) => a + sharesOf(x), 0);
+    const sorted = [...mineP].sort((a, b) => eng(b) - eng(a));
+    const top = sorted[0];
+    const viewsOf = (x) => dashViews[String(x.id)] || 0;
+    const viewsTotal = mineP.reduce((a, x) => a + viewsOf(x), 0);
+    const cards = [
+      ["Views", dashViewsOk ? viewsTotal : "—"], ["Posts", mineP.length], ["Reactions", reacts], ["Comments", cmts],
+      ["Shares", shares], ["Engagement", reacts + cmts + shares], ["Followers", followersOf(me).length],
+    ];
+    return (
+      <>
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Creator dashboard</Text>
+          <View style={styles.dashChips}>
+            {[["30", "30 days"], ["7", "7 days"], ["today", "Today"]].map(([k, label]) => (
+              <TouchableOpacity key={k} style={[styles.layoutChip, dashRange === k && styles.layoutChipOn]} onPress={() => setDashRange(k)}>
+                <Text style={[styles.layoutChipText, dashRange === k && { color: BLUE }]}>{label}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+          <View style={styles.dashGrid}>
+            {cards.map(([label, value]) => (
+              <View key={label} style={styles.dashCard}>
+                <Text style={styles.dashLabel}>{label}</Text>
+                <Text style={styles.dashValue}>{value}</Text>
+              </View>
+            ))}
+          </View>
+          <Text style={styles.settingsHint}>
+            Views = কতজন আলাদা মানুষের ফিডে তোমার পোস্ট এসেছে (একজন একবারই গোনা হয়)। আয় ট্র্যাক করা হয় না। Engagement = Reactions + Comments + Shares।\n{!dashViewsOk ? "Views দেখাতে post_views টেবিল বানাতে হবে (SQL দেখো)।" : ""}
+          </Text>
+        </View>
+
+        {top ? (
+          <View style={styles.section}>
+            <Text style={styles.settingsHeading}>Top post</Text>
+            {renderPost(top)}
+          </View>
+        ) : (
+          <View style={styles.emptyFeed}>
+            <Text style={styles.emptyText}>এই সময়ে তুমি কোনো পোস্ট করোনি।</Text>
+          </View>
+        )}
+
+        {sorted.length > 0 ? (
+          <View style={styles.section}>
+            <Text style={styles.settingsHeading}>Content</Text>
+            {sorted.map((x) => (
+              <View key={x.id} style={styles.dashRow}>
+                {postImgsOf(x)[0] ? (
+                  <Image source={{ uri: postImgsOf(x)[0] }} style={styles.dashThumb} />
+                ) : (
+                  <View style={[styles.dashThumb, { backgroundColor: x.bg_color || "#E4E6EB", alignItems: "center", justifyContent: "center" }]}>
+                    <Ionicons name={x.video_url ? "videocam" : "document-text"} size={20} color={x.bg_color ? "#fff" : "#65676B"} />
+                  </View>
+                )}
+                <View style={{ flex: 1, marginLeft: 10 }}>
+                  <Text style={styles.personName} numberOfLines={1}>{x.content || (x.video_url ? "Video" : "Photo")}</Text>
+                  <Text style={styles.chatStatus}>
+                    {formatDate(x.created_at)} · 👁 {viewsOf(x)} · 👍 {likeCounts[x.id] || 0} · 💬 {commentCounts[x.id] || 0} · ↗ {sharesOf(x)}
+                  </Text>
+                </View>
+              </View>
+            ))}
+          </View>
+        ) : null}
+      </>
+    );
+  };
+
+  const renderMemories = () => {
+    const t = new Date();
+    const mem = posts.filter((x) => {
+      if (x.user_id !== me) return false;
+      const d = new Date(x.created_at);
+      return d.getMonth() === t.getMonth() && d.getDate() === t.getDate() && d.getFullYear() < t.getFullYear();
+    });
+    return (
+      <>
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Memories</Text>
+          <Text style={styles.chatStatus}>আগের বছরগুলোতে আজকের দিনে তোমার পোস্ট</Text>
+        </View>
+        {mem.length === 0 ? (
+          <View style={styles.emptyFeed}>
+            <Text style={styles.emptyText}>আজকের দিনে আগের বছরের কোনো পোস্ট নেই।</Text>
+          </View>
+        ) : (
+          mem.map(renderPost)
+        )}
+      </>
+    );
+  };
+
   const renderMenuView = () => {
     const savedPosts = saved.map((id) => postById(id)).filter((x) => x && canSee(x));
     return (
@@ -3543,7 +3801,7 @@ export default function App() {
           <Text style={styles.profileBackText}>Back</Text>
         </TouchableOpacity>
 
-        {menuView === "saved" ? (
+        {menuView === "dashboard" ? renderDashboard() : menuView === "memories" ? renderMemories() : menuView === "saved" ? (
           <>
             <View style={styles.section}>
               <Text style={styles.sectionTitle}>Saved posts</Text>
@@ -3689,6 +3947,82 @@ export default function App() {
             </View>
           ) : null}
         </View>
+
+        {(() => {
+          const hls = highlights.filter((h) => h.user_id === uid);
+          if (!isMe && !hls.length) return null;
+          return (
+            <View style={styles.hlWrap}>
+              <Text style={styles.settingsHeading}>Highlights</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                {isMe ? (
+                  <TouchableOpacity style={styles.hlItem} onPress={() => { setHlSel({}); setHlTitle(""); setShowHlNew(true); }}>
+                    <View style={[styles.hlCircle, { backgroundColor: "#E4E6EB" }]}>
+                      <Ionicons name="add" size={30} color="#050505" />
+                    </View>
+                    <Text style={styles.hlName}>New</Text>
+                  </TouchableOpacity>
+                ) : null}
+                {hls.map((h) => {
+                  const first = (h.items || [])[0] || {};
+                  return (
+                    <TouchableOpacity key={h.id} style={styles.hlItem} onPress={() => setHlViewer({ hl: h, index: 0 })}>
+                      {h.cover_url ? (
+                        <Image source={{ uri: h.cover_url }} style={styles.hlCircle} />
+                      ) : (
+                        <View style={[styles.hlCircle, { backgroundColor: first.bg_color || "#111", alignItems: "center", justifyContent: "center" }]}>
+                          <Ionicons name={first.video_url ? "play" : "text"} size={22} color="#fff" />
+                        </View>
+                      )}
+                      <Text style={styles.hlName} numberOfLines={1}>{h.title}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          );
+        })()}
+
+        {isMe ? (
+          <View style={styles.profileActions}>
+            <TouchableOpacity style={styles.primaryBtn} onPress={() => { setMenuView("dashboard"); }}>
+              <Text style={styles.primaryBtnText}>Dashboard</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.secondaryBtn} onPress={() => setShowPostModal(true)}>
+              <Text style={styles.secondaryBtnText}>+ Create</Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
+
+        {(() => {
+          const fIds = friendReqs
+            .filter((x) => x.status === "accepted" && (x.sender_id === uid || x.receiver_id === uid))
+            .map((x) => (x.sender_id === uid ? x.receiver_id : x.sender_id));
+          if (!fIds.length) return null;
+          return (
+            <View style={styles.settingsCard}>
+              <View style={styles.followHead}>
+                <Text style={styles.settingsHeading}>Friends</Text>
+                <TouchableOpacity onPress={() => setProfileTab("friends")}>
+                  <Text style={styles.followInline}>See all</Text>
+                </TouchableOpacity>
+              </View>
+              <Text style={styles.chatStatus}>{fIds.length} friend{fIds.length > 1 ? "s" : ""}</Text>
+              <View style={styles.fgGrid}>
+                {fIds.slice(0, 6).map((id) => {
+                  const u = profileMap[id] || { name: "ShakilHub User" };
+                  return (
+                    <TouchableOpacity key={id} style={styles.fgItem} onPress={() => openProfile(id)}>
+                      <Avatar name={u.name} size={72} uri={u.avatar_url} online={isOnline(id)} />
+                      <Text style={styles.fgName} numberOfLines={1}>{u.name}</Text>
+                      {id !== me && mutualCount(id) > 0 ? <Text style={styles.sugMutual}>{mutualCount(id)} mutual</Text> : null}
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </View>
+          );
+        })()}
 
         {isMe || hasDetails ? (
           <View style={styles.settingsCard}>
@@ -5397,6 +5731,10 @@ export default function App() {
         </Text>
 
         <View style={styles.headerActions}>
+          <TouchableOpacity style={styles.headerIcon} onPress={() => setShowCreateMenu((v) => !v)}>
+            <Ionicons name="add" size={24} color="#050505" />
+          </TouchableOpacity>
+
           <TouchableOpacity style={styles.headerIcon} onPress={() => openSearch("")}>
             <Ionicons name="search" size={20} color="#050505" />
           </TouchableOpacity>
@@ -5414,6 +5752,26 @@ export default function App() {
           </TouchableOpacity>
         </View>
       </View>
+
+      {showCreateMenu ? (
+        <>
+          <Pressable style={styles.cmBackdrop} onPress={() => setShowCreateMenu(false)} />
+          <View style={styles.cmCard}>
+            {[
+              ["create-outline", "Post", () => setShowPostModal(true)],
+              ["add-circle-outline", "Story", () => setCreating(true)],
+              ["film-outline", "Reel", () => { setShowPostModal(true); pickVideo(); }],
+              ["radio-outline", "Live", () => showMessage("Live video শীঘ্রই আসছে!")],
+              ["chatbox-ellipses-outline", "Note", () => { setChatUser(null); setGroupChat(null); setNoteText(noteOf(me)); setNoteEdit(true); setShowMessenger(true); }],
+            ].map(([icon, label, fn]) => (
+              <TouchableOpacity key={label} style={styles.cmItem} onPress={() => { setShowCreateMenu(false); fn(); }}>
+                <Ionicons name={icon} size={22} color="#050505" />
+                <Text style={styles.cmText}>{label}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </>
+      ) : null}
 
       {/* TOP TAB BAR */}
       <View style={styles.tabBar}>
@@ -5762,6 +6120,25 @@ export default function App() {
 
             {!viewUserId && !menuView ? (
               <>
+                <View style={styles.menuList}>
+                  {[
+                    ["people", "Friends", otherPeople.filter((pp) => isOnline(pp.id)).length + " online", BLUE, () => setActiveTab("friends")],
+                    ["stats-chart", "Creator dashboard", "", "#8E44AD", () => setMenuView("dashboard")],
+                    ["time", "Memories", "", "#00A5A5", () => setMenuView("memories")],
+                    ["bookmark", "Saved", String(saved.length), "#8E44AD", () => setMenuView("saved")],
+                    ["play-circle", "Reels", "", "#F3425F", () => setActiveTab("video")],
+                  ].map(([icon, label, hint, color, fn]) => (
+                    <TouchableOpacity key={label} style={styles.menuItem} onPress={fn}>
+                      <View style={styles.menuItemIcon}>
+                        <Ionicons name={icon} size={20} color={color} />
+                      </View>
+                      <Text style={styles.menuItemText}>{label}</Text>
+                      {hint ? <Text style={styles.menuCount}>{hint}</Text> : null}
+                      <Ionicons name="chevron-forward" size={18} color="#65676B" />
+                    </TouchableOpacity>
+                  ))}
+                </View>
+
                 <View style={styles.settingsCard}>
                   <Text style={styles.settingsHeading}>Change name</Text>
                   <TextInput
@@ -6009,6 +6386,7 @@ export default function App() {
                   {userName}
                   {postFeeling ? <Text style={styles.postSharedTag}> is feeling {postFeeling}</Text> : null}
                   {taggedDraft.length ? <Text style={styles.postSharedTag}> with {taggedDraft.map((t) => t.name).join(", ")}</Text> : null}
+                  {postLocation.trim() ? <Text style={styles.postSharedTag}> at 📍 {postLocation.trim()}</Text> : null}
                 </Text>
                 <TouchableOpacity
                   style={[styles.privacyChip, { alignSelf: "flex-start", marginTop: 4 }]}
@@ -6102,6 +6480,22 @@ export default function App() {
                     >
                       <Ionicons name="close" size={16} color="#fff" />
                     </TouchableOpacity>
+                    {i > 0 ? (
+                      <TouchableOpacity
+                        style={[styles.pmThumbMv, { left: 6 }]}
+                        onPress={() => setSelectedImages((prev) => { const n = [...prev]; [n[i - 1], n[i]] = [n[i], n[i - 1]]; return n; })}
+                      >
+                        <Ionicons name="chevron-back" size={16} color="#fff" />
+                      </TouchableOpacity>
+                    ) : null}
+                    {i < selectedImages.length - 1 ? (
+                      <TouchableOpacity
+                        style={[styles.pmThumbMv, { right: 6 }]}
+                        onPress={() => setSelectedImages((prev) => { const n = [...prev]; [n[i + 1], n[i]] = [n[i], n[i + 1]]; return n; })}
+                      >
+                        <Ionicons name="chevron-forward" size={16} color="#fff" />
+                      </TouchableOpacity>
+                    ) : null}
                   </View>
                 ))}
                 {selectedImages.length < 10 ? (
@@ -6121,12 +6515,34 @@ export default function App() {
               </View>
             ) : null}
 
+            {showLocation ? (
+              <TextInput
+                style={[styles.settingsInput, { marginHorizontal: 14, marginTop: 8 }]}
+                placeholder="📍 Location (যেমন: Habiganj, Sylhet)"
+                placeholderTextColor="#8A8D91"
+                value={postLocation}
+                onChangeText={setPostLocation}
+              />
+            ) : null}
+
+            {selectedImages.length > 1 ? (
+              <View style={styles.layoutRow}>
+                <Text style={styles.pmAddTitle}>Layout</Text>
+                {[["classic", "Classic"], ["columns", "Columns"], ["frame", "Frame"]].map(([k, label]) => (
+                  <TouchableOpacity key={k} style={[styles.layoutChip, postLayout === k && styles.layoutChipOn]} onPress={() => setPostLayout(k)}>
+                    <Text style={[styles.layoutChipText, postLayout === k && { color: BLUE }]}>{label}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            ) : null}
+
             <View style={styles.pmAddBar}>
               <Text style={styles.pmAddTitle}>Add to your post</Text>
               <View style={styles.pmAddRow}>
                 <TouchableOpacity onPress={pickImage}><Ionicons name="images" size={26} color="#45BD62" /></TouchableOpacity>
                 <TouchableOpacity onPress={pickVideo}><Ionicons name="videocam" size={27} color="#F3425F" /></TouchableOpacity>
                 <TouchableOpacity onPress={() => setShowFeelings((v) => !v)}><Ionicons name="happy" size={26} color="#F7B125" /></TouchableOpacity>
+                <TouchableOpacity onPress={() => setShowLocation((v) => !v)}><Ionicons name="location" size={26} color="#E41E3F" /></TouchableOpacity>
                 <TouchableOpacity onPress={() => setShowTagPicker((v) => !v)}><Ionicons name="person-add" size={25} color={BLUE} /></TouchableOpacity>
                 <TouchableOpacity
                   onPress={() => {
@@ -6274,6 +6690,104 @@ export default function App() {
               </View>
             )}
           </ScrollView>
+        </View>
+      ) : null}
+
+      {/* NEW HIGHLIGHT */}
+      {showHlNew ? (
+        <View style={[styles.mmOverlay, { zIndex: 220 }]}>
+          <Pressable style={styles.mmBackdrop} onPress={() => setShowHlNew(false)} />
+          <View style={[styles.mmCard, { maxHeight: "80%", padding: 14 }]}>
+            <Text style={styles.sectionTitle}>New highlight</Text>
+            <TextInput
+              style={styles.settingsInput}
+              placeholder="নাম (যেমন: Trip, Friends)"
+              placeholderTextColor="#8A8D91"
+              value={hlTitle}
+              onChangeText={setHlTitle}
+              maxLength={20}
+            />
+            {stories.filter((st) => st.user_id === me).length === 0 ? (
+              <Text style={styles.emptyText}>
+                Highlight বানাতে আগে একটা Story দাও। Story ২৪ ঘণ্টার মধ্যে থাকলেই এখানে বেছে নেওয়া যায়।
+              </Text>
+            ) : (
+              <ScrollView style={{ maxHeight: 300 }}>
+                <View style={styles.photoGrid}>
+                  {stories.filter((st) => st.user_id === me).map((st) => (
+                    <TouchableOpacity key={st.id} style={styles.photoCell} onPress={() => setHlSel((prev) => ({ ...prev, [st.id]: !prev[st.id] }))}>
+                      {st.image_url ? (
+                        <Image source={{ uri: st.image_url }} style={{ width: "100%", height: "100%" }} resizeMode="cover" />
+                      ) : (
+                        <View style={{ flex: 1, backgroundColor: st.bg_color || "#111", alignItems: "center", justifyContent: "center" }}>
+                          <Ionicons name={st.video_url ? "play" : "text"} size={24} color="#fff" />
+                        </View>
+                      )}
+                      {hlSel[st.id] ? (
+                        <View style={styles.hlCheck}>
+                          <Ionicons name="checkmark-circle" size={26} color={BLUE} />
+                        </View>
+                      ) : null}
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </ScrollView>
+            )}
+            <TouchableOpacity style={[styles.primaryBtnWide, { marginTop: 10 }]} onPress={createHighlight}>
+              <Text style={styles.primaryBtnText}>Add to profile</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : null}
+
+      {/* HIGHLIGHT VIEWER */}
+      {hlViewer ? (
+        <View style={[styles.overlay, { zIndex: 270 }]}>
+          <View style={styles.pvInner}>
+            {(() => {
+              const it = hlViewer.hl.items[hlViewer.index] || {};
+              return it.image_url ? (
+                <Image source={{ uri: it.image_url }} style={styles.sFill} resizeMode="contain" />
+              ) : it.video_url ? (
+                <StoryVideo key={hlViewer.hl.id + hlViewer.index} uri={it.video_url} />
+              ) : (
+                <View style={[styles.sFill, { backgroundColor: it.bg_color || BLUE, alignItems: "center", justifyContent: "center", padding: 24 }]}>
+                  <Text style={styles.sBigText}>{it.text_content}</Text>
+                </View>
+              );
+            })()}
+
+            <View style={styles.sTapRow}>
+              <Pressable style={{ flex: 1 }} onPress={() => setHlViewer((v) => ({ ...v, index: Math.max(0, v.index - 1) }))} />
+              <Pressable
+                style={{ flex: 2 }}
+                onPress={() => setHlViewer((v) => (v.index < v.hl.items.length - 1 ? { ...v, index: v.index + 1 } : null))}
+              />
+            </View>
+
+            <View style={styles.sTop} pointerEvents="box-none">
+              <View style={styles.sBars}>
+                {hlViewer.hl.items.map((_, i) => (
+                  <View key={i} style={styles.sBarBg}>
+                    <View style={[styles.sBarFill, { width: i <= hlViewer.index ? "100%" : "0%" }]} />
+                  </View>
+                ))}
+              </View>
+              <View style={styles.sHead}>
+                <Text style={styles.sUserName}>{hlViewer.hl.title}</Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 16 }}>
+                  {hlViewer.hl.user_id === me ? (
+                    <TouchableOpacity onPress={() => deleteHighlight(hlViewer.hl.id)}>
+                      <Ionicons name="trash-outline" size={24} color="#fff" />
+                    </TouchableOpacity>
+                  ) : null}
+                  <TouchableOpacity onPress={() => setHlViewer(null)}>
+                    <Ionicons name="close" size={30} color="#fff" />
+                  </TouchableOpacity>
+                </View>
+              </View>
+            </View>
+          </View>
         </View>
       ) : null}
 
@@ -6831,6 +7345,35 @@ const styles = StyleSheet.create({
   sugCard: { width: 140, borderWidth: 1, borderColor: "#E4E6EB", borderRadius: 12, padding: 10, marginRight: 10, alignItems: "stretch", gap: 8 },
   sugName: { fontSize: 14, fontWeight: "bold", color: "#050505", marginTop: 8, maxWidth: 120 },
   notifRowNew: { backgroundColor: "#E7F3FF", borderRadius: 8, paddingHorizontal: 6 },
+
+  // FROM THE FACEBOOK VIDEO
+  cmBackdrop: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 119 },
+  cmCard: { position: "absolute", top: 54, right: 12, width: 200, backgroundColor: "#fff", borderRadius: 14, paddingVertical: 6, zIndex: 120, elevation: 12, shadowColor: "#000", shadowOpacity: 0.2, shadowRadius: 10, shadowOffset: { width: 0, height: 3 } },
+  cmItem: { flexDirection: "row", alignItems: "center", gap: 14, paddingVertical: 13, paddingHorizontal: 16 },
+  cmText: { fontSize: 16, fontWeight: "600", color: "#050505" },
+  followInline: { color: BLUE, fontWeight: "bold", fontSize: 15, paddingHorizontal: 6 },
+  layoutRow: { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "#fff", marginTop: 8, marginHorizontal: 14, borderWidth: 1, borderColor: "#E4E6EB", borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, flexWrap: "wrap" },
+  layoutChip: { backgroundColor: "#F0F2F5", borderRadius: 16, paddingVertical: 6, paddingHorizontal: 14 },
+  layoutChipOn: { backgroundColor: "#E7F3FF" },
+  layoutChipText: { fontSize: 13, fontWeight: "700", color: "#65676B" },
+  profileActions: { flexDirection: "row", gap: 8, backgroundColor: "#fff", paddingHorizontal: 14, paddingBottom: 12 },
+  fgGrid: { flexDirection: "row", flexWrap: "wrap", marginTop: 10 },
+  fgItem: { width: "33.333%", alignItems: "center", paddingVertical: 8 },
+  fgName: { fontSize: 13, fontWeight: "600", color: "#050505", marginTop: 6, maxWidth: 100 },
+  dashChips: { flexDirection: "row", gap: 8, marginVertical: 10 },
+  dashGrid: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  dashCard: { width: "48.5%", borderWidth: 1, borderColor: "#E4E6EB", borderRadius: 12, padding: 12 },
+  dashLabel: { fontSize: 13, color: "#65676B", fontWeight: "600" },
+  dashValue: { fontSize: 26, fontWeight: "bold", color: "#050505", marginTop: 4 },
+  dashRow: { flexDirection: "row", alignItems: "center", paddingVertical: 8 },
+  dashThumb: { width: 56, height: 56, borderRadius: 8, backgroundColor: "#E4E6EB" },
+
+  pmThumbMv: { position: "absolute", bottom: 6, width: 26, height: 26, borderRadius: 13, backgroundColor: "rgba(0,0,0,0.65)", alignItems: "center", justifyContent: "center" },
+  hlWrap: { backgroundColor: "#fff", paddingHorizontal: 14, paddingTop: 12, paddingBottom: 4 },
+  hlItem: { alignItems: "center", marginRight: 14, width: 72 },
+  hlCircle: { width: 64, height: 64, borderRadius: 32, alignItems: "center", justifyContent: "center", borderWidth: 2, borderColor: "#E4E6EB" },
+  hlName: { fontSize: 12, color: "#050505", marginTop: 5, fontWeight: "600", maxWidth: 70 },
+  hlCheck: { position: "absolute", top: 6, right: 6, backgroundColor: "#fff", borderRadius: 13 },
 
   // MESSENGER HOME
   mHeader: { height: 60, flexDirection: "row", alignItems: "center", paddingHorizontal: 8, gap: 6 },
