@@ -86,6 +86,7 @@ const DETAIL_FIELDS = [
   { key: "lives_in", prefix: "Lives in ", label: "Lives in", icon: "location-outline", ph: "Madhabpur, Sylhet, Bangladesh" },
   { key: "hometown", prefix: "From ", label: "From", icon: "home-outline", ph: "Habiganj" },
   { key: "birthday", prefix: "", label: "Birthday", icon: "gift-outline", ph: "12 December 2005" },
+  { key: "birth_date", prefix: "Born on ", label: "Birth date (YYYY-MM-DD, বন্ধুরা জন্মদিনে রিমাইন্ডার পাবে)", icon: "calendar-outline", ph: "2005-12-12" },
   { key: "relationship", prefix: "Relationship: ", label: "Relationship", icon: "heart-outline", ph: "Single / In a relationship / Married" },
   { key: "work", prefix: "", label: "Work", icon: "briefcase-outline", ph: "Software engineer at ..." },
   { key: "education", prefix: "", label: "Education", icon: "school-outline", ph: "Habiganj Polytechnic Institute" },
@@ -571,6 +572,10 @@ export default function App() {
   const [postFeeling, setPostFeeling] = useState(null);
   const [postBg, setPostBg] = useState(null);
   const [showFeelings, setShowFeelings] = useState(false);
+  const [pollDraft, setPollDraft] = useState(null); // null or array of option texts
+  const [taggedDraft, setTaggedDraft] = useState([]);
+  const [showTagPicker, setShowTagPicker] = useState(false);
+  const [pollVotes, setPollVotes] = useState([]); // { post_id (string), user_id, option_idx }
   const [photoViewer, setPhotoViewer] = useState(null); // { list, index }
   const [feedCount, setFeedCount] = useState(10);
   const [likeRows, setLikeRows] = useState([]);
@@ -971,6 +976,14 @@ export default function App() {
     if (r.status === "accepted") return { state: "friends", row: r };
     return { state: r.sender_id === me ? "sent" : "received", row: r };
   };
+  const friendIdsOf = (uid) =>
+    friendReqs
+      .filter((x) => x.status === "accepted" && (x.sender_id === uid || x.receiver_id === uid))
+      .map((x) => (x.sender_id === uid ? x.receiver_id : x.sender_id));
+  const mutualCount = (uid) => {
+    const mineSet = new Set(friendIdsOf(me));
+    return friendIdsOf(uid).filter((i) => mineSet.has(i) && i !== me && i !== uid).length;
+  };
   const friendCount = (id) =>
     friendReqs.filter((x) => x.status === "accepted" && (x.sender_id === id || x.receiver_id === id)).length;
   const incomingReqs = friendReqs.filter((x) => x.status === "pending" && x.receiver_id === me);
@@ -1068,6 +1081,15 @@ export default function App() {
         continue;
       }
       const idSet = new Set(chunk.map(String));
+      if (posts.some((x) => idSet.has(String(x.id)) && x.poll)) {
+        const pv = await supabase.from("poll_votes").select("post_id,user_id,option_idx").in("post_id", chunk.map(String));
+        if (!pv.error) {
+          setPollVotes((prev) => [
+            ...prev.filter((r) => !idSet.has(r.post_id)),
+            ...(pv.data || []).map((r) => ({ post_id: String(r.post_id), user_id: r.user_id, option_idx: r.option_idx })),
+          ]);
+        }
+      }
       const rows = (lk.data || []).map((r) => ({ post_id: r.post_id, user_id: r.user_id, reaction: r.reaction || "like" }));
 
       setLikes((prev) => {
@@ -1096,6 +1118,24 @@ export default function App() {
         return n;
       });
     }
+  };
+
+  const votePoll = async (post, idx) => {
+    const pid = String(post.id);
+    const cur = pollVotes.find((v) => v.post_id === pid && v.user_id === me);
+    const without = (list) => list.filter((v) => !(v.post_id === pid && v.user_id === me));
+
+    if (cur && cur.option_idx === idx) {
+      setPollVotes((prev) => without(prev));
+      const { error } = await supabase.from("poll_votes").delete().eq("post_id", pid).eq("user_id", me);
+      if (error) { showMessage("Vote বাতিল হয়নি: " + error.message, "error"); statsLoaded.current.delete(pid); }
+      return;
+    }
+    setPollVotes((prev) => [...without(prev), { post_id: pid, user_id: me, option_idx: idx }]);
+    const { error } = await supabase
+      .from("poll_votes")
+      .upsert({ post_id: pid, user_id: me, option_idx: idx }, { onConflict: "post_id,user_id" });
+    if (error) { showMessage("Vote দেওয়া যায়নি: " + error.message, "error"); statsLoaded.current.delete(pid); }
   };
 
   const fetchPosts = async () => {
@@ -1386,6 +1426,7 @@ export default function App() {
         setSelectedImages((prev) => [...prev, ...result.assets].slice(0, 10));
         setSelectedVideo(null);
         setPostBg(null);
+        setPollDraft(null);
       }
     } catch (error) {
       showMessage("ছবি নির্বাচন করা যায়নি: " + error.message, "error");
@@ -1408,6 +1449,7 @@ export default function App() {
         setSelectedVideo(asset);
         setSelectedImages([]);
         setPostBg(null);
+        setPollDraft(null);
       }
     } catch (error) {
       showMessage("Video নির্বাচন করা যায়নি: " + error.message, "error");
@@ -1763,6 +1805,9 @@ export default function App() {
     setPostFeeling(null);
     setPostBg(null);
     setShowFeelings(false);
+    setPollDraft(null);
+    setTaggedDraft([]);
+    setShowTagPicker(false);
   };
 
   const createPost = async () => {
@@ -1771,6 +1816,12 @@ export default function App() {
       return;
     }
     if (!me) return;
+
+    const pollOpts = pollDraft ? pollDraft.map((x) => x.trim()).filter(Boolean) : null;
+    if (pollDraft) {
+      if (!postText.trim()) { showMessage("Poll এর প্রশ্নটা লিখো", "error"); return; }
+      if (pollOpts.length < 2) { showMessage("কমপক্ষে ২টা অপশন দাও", "error"); return; }
+    }
 
     setLoading(true);
     try {
@@ -1788,6 +1839,8 @@ export default function App() {
           mentions: mentionsDraft.filter((m) => postText.includes("@" + m.name)),
           ...(urls.length > 1 ? { image_urls: urls } : {}),
           ...(postFeeling ? { feeling: postFeeling } : {}),
+          ...(pollOpts ? { poll: { options: pollOpts } } : {}),
+          ...(taggedDraft.length ? { tagged: taggedDraft } : {}),
           ...(postBg && !urls.length && !videoUrl && postText.trim() ? { bg_color: postBg } : {}),
         })
         .select()
@@ -3095,6 +3148,33 @@ export default function App() {
   ) : null;
 
   // ---------- POST CARD ----------
+  const renderPoll = (post) => {
+    const opts = (post.poll && post.poll.options) || [];
+    const pid = String(post.id);
+    const rows = pollVotes.filter((v) => v.post_id === pid);
+    const mineVote = rows.find((v) => v.user_id === me);
+    const total = rows.length;
+    const showResults = !!mineVote || post.user_id === me;
+    return (
+      <View style={styles.pollBox}>
+        {opts.map((o, i) => {
+          const n = rows.filter((v) => v.option_idx === i).length;
+          const pct = total ? Math.round((n / total) * 100) : 0;
+          const picked = !!mineVote && mineVote.option_idx === i;
+          return (
+            <TouchableOpacity key={i} style={[styles.pollOpt, picked && styles.pollOptOn]} onPress={() => votePoll(post, i)}>
+              {showResults ? <View style={[styles.pollFill, { width: pct + "%" }]} /> : null}
+              <Text style={[styles.pollText, picked && { color: BLUE }]} numberOfLines={2}>{o}</Text>
+              {picked ? <Ionicons name="checkmark-circle" size={18} color={BLUE} /> : null}
+              {showResults ? <Text style={styles.pollPct}>{pct}%</Text> : null}
+            </TouchableOpacity>
+          );
+        })}
+        <Text style={styles.pollTotal}>{total} vote{total === 1 ? "" : "s"}{mineVote ? " · তুমি ভোট দিয়েছো" : ""}</Text>
+      </View>
+    );
+  };
+
   const renderPost = (post) => {
     needStats(post.id);
     const myReaction = REACTIONS.find((r) => r.key === likes[post.id]);
@@ -3176,6 +3256,7 @@ export default function App() {
                 {profileMap[post.user_id]?.verified ? <Text style={styles.verifiedMark}> ✔</Text> : null}
                 {post.shared_post_id ? <Text style={styles.postSharedTag}> shared a post</Text> : null}
                 {post.feeling ? <Text style={styles.postSharedTag}> is feeling {post.feeling}</Text> : null}
+                {Array.isArray(post.tagged) && post.tagged.length ? <Text style={styles.postSharedTag}> with {post.tagged.map((t) => t.name).join(", ")}</Text> : null}
               </Text>
             </TouchableOpacity>
             <View style={styles.postMetaRow}>
@@ -3276,6 +3357,8 @@ export default function App() {
 
         {imgs.length ? <PostImages list={imgs} onOpen={(i) => setPhotoViewer({ list: imgs, index: i })} /> : null}
         {post.video_url ? <PostVideo uri={post.video_url} style={styles.postVideo} autoSize /> : null}
+
+        {post.poll && post.poll.options ? renderPoll(post) : null}
 
         {post.shared_post_id ? (
           <View style={styles.embed}>
@@ -3561,6 +3644,8 @@ export default function App() {
             </TouchableOpacity>
             <Text style={styles.followDot}>•</Text>
             <Text style={styles.followText}>{friendCount(uid)} friends</Text>
+            {!isMe && mutualCount(uid) > 0 ? <Text style={styles.followDot}>•</Text> : null}
+            {!isMe && mutualCount(uid) > 0 ? <Text style={styles.followText}>{mutualCount(uid)} mutual</Text> : null}
           </View>
 
           {isMe ? (
@@ -5240,7 +5325,21 @@ export default function App() {
     const d = new Date(p.created_at);
     return d.getMonth() === today.getMonth() && d.getDate() === today.getDate() && d.getFullYear() < today.getFullYear();
   });
-  const suggestions = otherPeople.filter((pp) => friendStatus(pp.id).state === "none").slice(0, 10);
+  const suggestions = otherPeople
+    .filter((pp) => friendStatus(pp.id).state === "none")
+    .sort((a, b) => mutualCount(b.id) - mutualCount(a.id))
+    .slice(0, 10);
+  const todayMD = String(today.getMonth() + 1).padStart(2, "0") + "-" + String(today.getDate()).padStart(2, "0");
+  const birthdays = otherPeople.filter((pp) => pp.birth_date && String(pp.birth_date).slice(5, 10) === todayMD);
+  const trending = (() => {
+    const since = Date.now() - 7 * 86400000;
+    const m = {};
+    visiblePosts.forEach((x) => {
+      if (new Date(x.created_at).getTime() < since) return;
+      (x.content || "").match(/#[^\s#@]+/g)?.forEach((t) => { const k = t.toLowerCase(); m[k] = (m[k] || 0) + 1; });
+    });
+    return Object.entries(m).sort((a, b) => b[1] - a[1]).slice(0, 6);
+  })();
   const notifUnread = notifications.filter((n) => n.created_at && new Date(n.created_at).getTime() > notifSeen).length;
 
   const leftSidebar = (
@@ -5461,6 +5560,37 @@ export default function App() {
               </View>
             ) : (
               <>
+                {birthdays.length > 0 ? (
+                  <View style={styles.bdayCard}>
+                    <Text style={styles.bdayEmoji}>🎂</Text>
+                    <View style={{ flex: 1, marginLeft: 10 }}>
+                      <Text style={styles.memTitle} numberOfLines={2}>
+                        {birthdays.map((b) => b.name).join(", ")} {birthdays.length > 1 ? "have birthdays" : "has a birthday"} today
+                      </Text>
+                      <TouchableOpacity
+                        style={styles.bdayBtn}
+                        onPress={() => { const b = birthdays[0]; openChat(b); setChatInput("Happy birthday! 🎂🎉"); }}
+                      >
+                        <Text style={styles.primaryBtnText}>Wish {birthdays[0].name.split(" ")[0]}</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ) : null}
+
+                {trending.length > 0 ? (
+                  <View style={styles.trendCard}>
+                    <Text style={styles.memTitle}>🔥 Trending</Text>
+                    <View style={styles.trendRow}>
+                      {trending.map(([tag, n]) => (
+                        <TouchableOpacity key={tag} style={styles.trendChip} onPress={() => openSearch(tag)}>
+                          <Text style={styles.trendChipText}>{tag}</Text>
+                          <Text style={styles.trendCount}>{n}</Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  </View>
+                ) : null}
+
                 {memories.length > 0 ? (
                   <>
                     <View style={styles.memCard}>
@@ -5486,6 +5616,7 @@ export default function App() {
                               <TouchableOpacity onPress={() => openProfile(pp.id)} style={{ alignItems: "center" }}>
                                 <Avatar name={pp.name} size={84} uri={pp.avatar_url} />
                                 <Text style={styles.sugName} numberOfLines={1}>{pp.name}</Text>
+                                {mutualCount(pp.id) > 0 ? <Text style={styles.sugMutual}>{mutualCount(pp.id)} mutual friend{mutualCount(pp.id) > 1 ? "s" : ""}</Text> : null}
                               </TouchableOpacity>
                               <TouchableOpacity style={styles.primaryBtnWide} onPress={() => sendFriendReq(pp.id)}>
                                 <Text style={styles.primaryBtnText}>Add friend</Text>
@@ -5803,7 +5934,19 @@ export default function App() {
 
           <ScrollView contentContainerStyle={styles.feedContent} keyboardShouldPersistTaps="handled">
             {!sq ? (
-              <Text style={[styles.emptyText, { padding: 24 }]}>নাম, পোস্টের লেখা বা #হ্যাশট্যাগ লিখে খোঁজো।</Text>
+              <View style={{ padding: 18 }}>
+                <Text style={styles.emptyText}>নাম, পোস্টের লেখা বা #হ্যাশট্যাগ লিখে খোঁজো।</Text>
+                {trending.length > 0 ? (
+                  <View style={[styles.trendRow, { marginTop: 14, justifyContent: "center" }]}>
+                    {trending.map(([tag, n]) => (
+                      <TouchableOpacity key={tag} style={styles.trendChip} onPress={() => { setSearchText(tag); setSearchTab("posts"); }}>
+                        <Text style={styles.trendChipText}>{tag}</Text>
+                        <Text style={styles.trendCount}>{n}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
             ) : searchTab === "people" ? (
               searchPeople.length === 0 ? (
                 <Text style={[styles.emptyText, { padding: 24 }]}>কোনো মানুষ পাওয়া যায়নি।</Text>
@@ -5865,6 +6008,7 @@ export default function App() {
                 <Text style={styles.postUserName}>
                   {userName}
                   {postFeeling ? <Text style={styles.postSharedTag}> is feeling {postFeeling}</Text> : null}
+                  {taggedDraft.length ? <Text style={styles.postSharedTag}> with {taggedDraft.map((t) => t.name).join(", ")}</Text> : null}
                 </Text>
                 <TouchableOpacity
                   style={[styles.privacyChip, { alignSelf: "flex-start", marginTop: 4 }]}
@@ -5905,7 +6049,35 @@ export default function App() {
               </View>
             ) : null}
 
-            {selectedImages.length === 0 && !selectedVideo ? (
+            {pollDraft ? (
+              <View style={styles.pollEdit}>
+                <Text style={styles.settingsHeading}>Poll options</Text>
+                {pollDraft.map((o, i) => (
+                  <View key={i} style={styles.pollEditRow}>
+                    <TextInput
+                      style={[styles.settingsInput, { flex: 1, marginBottom: 0 }]}
+                      placeholder={"Option " + (i + 1)}
+                      placeholderTextColor="#8A8D91"
+                      value={o}
+                      maxLength={60}
+                      onChangeText={(v) => setPollDraft((prev) => prev.map((x, j) => (j === i ? v : x)))}
+                    />
+                    {pollDraft.length > 2 ? (
+                      <TouchableOpacity onPress={() => setPollDraft((prev) => prev.filter((_, j) => j !== i))}>
+                        <Ionicons name="close-circle" size={22} color="#8A8D91" />
+                      </TouchableOpacity>
+                    ) : null}
+                  </View>
+                ))}
+                {pollDraft.length < 4 ? (
+                  <TouchableOpacity onPress={() => setPollDraft((prev) => [...prev, ""])}>
+                    <Text style={styles.pollAdd}>+ Add option</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+            ) : null}
+
+            {selectedImages.length === 0 && !selectedVideo && !pollDraft ? (
               <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.pmColors}>
                 {[null, ...STORY_BGS].map((c, i) => (
                   <TouchableOpacity
@@ -5955,8 +6127,44 @@ export default function App() {
                 <TouchableOpacity onPress={pickImage}><Ionicons name="images" size={26} color="#45BD62" /></TouchableOpacity>
                 <TouchableOpacity onPress={pickVideo}><Ionicons name="videocam" size={27} color="#F3425F" /></TouchableOpacity>
                 <TouchableOpacity onPress={() => setShowFeelings((v) => !v)}><Ionicons name="happy" size={26} color="#F7B125" /></TouchableOpacity>
+                <TouchableOpacity onPress={() => setShowTagPicker((v) => !v)}><Ionicons name="person-add" size={25} color={BLUE} /></TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => {
+                    if (selectedImages.length || selectedVideo) { showMessage("Poll এর সাথে ছবি/ভিডিও দেওয়া যায় না", "error"); return; }
+                    setPostBg(null);
+                    setPollDraft((prev) => (prev ? null : ["", ""]));
+                  }}
+                >
+                  <Ionicons name="stats-chart" size={24} color="#8E44AD" />
+                </TouchableOpacity>
               </View>
             </View>
+
+            {showTagPicker ? (
+              <View style={styles.feelBox}>
+                <Text style={styles.settingsHeading}>Tag friends</Text>
+                {otherPeople.length === 0 ? (
+                  <Text style={styles.emptyText}>এখনো কেউ নেই।</Text>
+                ) : (
+                  otherPeople.map((pp) => {
+                    const on = taggedDraft.some((t) => t.id === pp.id);
+                    return (
+                      <TouchableOpacity
+                        key={pp.id}
+                        style={styles.personRow}
+                        onPress={() =>
+                          setTaggedDraft((prev) => (on ? prev.filter((t) => t.id !== pp.id) : [...prev, { id: pp.id, name: pp.name }].slice(0, 10)))
+                        }
+                      >
+                        <Avatar name={pp.name} size={40} uri={pp.avatar_url} />
+                        <Text style={[styles.personName, { flex: 1, marginLeft: 12 }]}>{pp.name}</Text>
+                        <Ionicons name={on ? "checkbox" : "square-outline"} size={24} color={BLUE} />
+                      </TouchableOpacity>
+                    );
+                  })
+                )}
+              </View>
+            ) : null}
 
             {showFeelings ? (
               <View style={styles.feelBox}>
@@ -6547,6 +6755,27 @@ const styles = StyleSheet.create({
   settingsHeading: { fontSize: 17, fontWeight: "bold", color: "#050505", marginBottom: 10 },
   settingsInput: { backgroundColor: "#F0F2F5", borderRadius: 9, paddingHorizontal: 14, paddingVertical: 12, fontSize: 15, color: "#050505", marginBottom: 10, ...(Platform.OS === "web" ? { outlineStyle: "none" } : {}) },
   primaryBtnWide: { backgroundColor: BLUE, paddingVertical: 11, borderRadius: 8, alignItems: "center" },
+
+  // POLLS, BIRTHDAYS, TRENDING
+  pollBox: { marginHorizontal: 14, marginTop: 6, marginBottom: 8 },
+  pollOpt: { flexDirection: "row", alignItems: "center", gap: 8, borderWidth: 1, borderColor: "#CED0D4", borderRadius: 10, paddingVertical: 12, paddingHorizontal: 14, marginBottom: 8, overflow: "hidden", backgroundColor: "#fff" },
+  pollOptOn: { borderColor: BLUE },
+  pollFill: { position: "absolute", top: 0, left: 0, bottom: 0, backgroundColor: "#E7F3FF" },
+  pollText: { flex: 1, fontSize: 15, color: "#050505", fontWeight: "600" },
+  pollPct: { fontSize: 14, color: "#65676B", fontWeight: "bold" },
+  pollTotal: { fontSize: 12, color: "#65676B", marginTop: 2 },
+  pollEdit: { backgroundColor: "#fff", marginTop: 8, padding: 14 },
+  pollEditRow: { flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 10 },
+  pollAdd: { color: BLUE, fontWeight: "bold", paddingVertical: 6 },
+  bdayCard: { flexDirection: "row", alignItems: "center", backgroundColor: "#fff", padding: 14, marginBottom: 8, borderRadius: Platform.OS === "web" ? 8 : 0 },
+  bdayEmoji: { fontSize: 38 },
+  bdayBtn: { alignSelf: "flex-start", backgroundColor: BLUE, paddingVertical: 8, paddingHorizontal: 16, borderRadius: 7, marginTop: 8 },
+  trendCard: { backgroundColor: "#fff", padding: 14, marginBottom: 8, borderRadius: Platform.OS === "web" ? 8 : 0 },
+  trendRow: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 10 },
+  trendChip: { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: "#E7F3FF", borderRadius: 16, paddingVertical: 7, paddingHorizontal: 12 },
+  trendChipText: { color: BLUE, fontWeight: "bold", fontSize: 14 },
+  trendCount: { color: "#65676B", fontSize: 12, fontWeight: "600" },
+  sugMutual: { fontSize: 12, color: "#65676B", marginTop: 2 },
 
   // FACEBOOK-STYLE EXTRAS
   mainRow: { flex: 1, flexDirection: "row" },
