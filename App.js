@@ -16,6 +16,7 @@ import { supabase } from "./supabase";
 
 const BLUE = "#1877F2";
 const BUCKET = "post-images";
+const LOGO = require("./assets/logo.png"); // ShakilHub wordmark (900x238)
 const GIPHY_KEY = process.env.EXPO_PUBLIC_GIPHY_KEY || "";
 const MAX_VIDEO_MB = 50;
 const STORY_MS = 6000;
@@ -818,6 +819,33 @@ export default function App() {
       ch.send({ type: "broadcast", event: "typing", payload: { from: me } });
     }
   };
+
+  // WEB: tab title, icon, manifest (installable app) and a tiny service worker
+  useEffect(() => {
+    if (Platform.OS !== "web" || typeof document === "undefined") return;
+    try {
+      document.title = "ShakilHub";
+      const head = document.head;
+      const link = (rel, href, extra) => {
+        let el = head.querySelector('link[rel="' + rel + '"]');
+        if (!el) { el = document.createElement("link"); el.rel = rel; head.appendChild(el); }
+        el.href = href;
+        if (extra) Object.keys(extra).forEach((k) => el.setAttribute(k, extra[k]));
+      };
+      const meta = (name, content) => {
+        let el = head.querySelector('meta[name="' + name + '"]');
+        if (!el) { el = document.createElement("meta"); el.name = name; head.appendChild(el); }
+        el.content = content;
+      };
+      link("manifest", "/manifest.json");
+      link("icon", "/favicon.png", { type: "image/png" });
+      link("apple-touch-icon", "/apple-touch-icon.png");
+      meta("theme-color", "#0A1F9C");
+      meta("apple-mobile-web-app-capable", "yes");
+      meta("apple-mobile-web-app-title", "ShakilHub");
+      if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+    } catch (e) {}
+  }, []);
 
   // DARK MODE (web): inverts the page colours, keeps photos/videos and full-screen overlays natural
   useEffect(() => {
@@ -4286,9 +4314,7 @@ export default function App() {
     return (
       <View style={styles.authContainer}>
         <ScrollView contentContainerStyle={styles.authScroll} keyboardShouldPersistTaps="handled">
-          <Text style={styles.authLogo}>
-            Shakil<Text style={styles.logoHub}>Hub</Text>
-          </Text>
+          <Image source={LOGO} style={styles.authLogoImg} resizeMode="contain" />
           <View style={[styles.authCard, { marginTop: 24 }]}>
             <Text style={styles.authTitle}>নতুন Password দাও</Text>
             <Text style={styles.authSubtitle}>তোমার অ্যাকাউন্টের জন্য নতুন Password বানাও</Text>
@@ -4312,9 +4338,7 @@ export default function App() {
       <View style={styles.authContainer}>
         <StatusBar barStyle="dark-content" />
         <ScrollView contentContainerStyle={styles.authScroll} keyboardShouldPersistTaps="handled">
-          <Text style={styles.authLogo}>
-            Shakil<Text style={styles.logoHub}>Hub</Text>
-          </Text>
+          <Image source={LOGO} style={styles.authLogoImg} resizeMode="contain" />
           <Text style={styles.tagline}>Connect, Share & Grow 🌎</Text>
 
           {resetMode ? (
@@ -5781,9 +5805,7 @@ export default function App() {
 
       {/* HEADER */}
       <View style={styles.header}>
-        <Text style={styles.headerLogo}>
-          Shakil<Text style={styles.logoHub}>Hub</Text>
-        </Text>
+        <Image source={LOGO} style={styles.headerLogoImg} resizeMode="contain" />
 
         <View style={styles.headerActions}>
           <TouchableOpacity style={styles.headerIcon} onPress={() => setShowCreateMenu((v) => !v)}>
@@ -7203,6 +7225,8 @@ const styles = StyleSheet.create({
 
   // HEADER
   header: { height: 58, backgroundColor: "#FFFFFF", paddingHorizontal: 14, flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  headerLogoImg: { height: 36, width: 136 },
+  authLogoImg: { height: 76, width: 288 },
   headerLogo: { fontSize: 27, fontWeight: "bold", color: BLUE },
   logoHub: { color: "#00C6FF" },
   headerActions: { flexDirection: "row", gap: 10 },
